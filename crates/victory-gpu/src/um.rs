@@ -455,14 +455,25 @@ pub(crate) fn mirror_wanted() {
 }
 
 pub(crate) fn own(bytes: usize, card: bool) -> Option<usize> {
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const REACH: usize = 0xE000_0000;
-    get()?;
-    let (lowest, highest) = if card {
-        (REACH, SPACE.1)
+    if card {
+        own_in(bytes, true, (REACH, SPACE.1))
     } else {
-        (SPACE.0, REACH)
-    };
+        own_in(bytes, false, (SPACE.0, REACH))
+    }
+}
+
+/// [`own`] on the card, where records' 32-bit locators reach it through the
+/// first mirror (`victory_shader::emit::RECORDS_SPACE` and up, the first
+/// mirror's stride).
+pub(crate) fn own_records_reach(bytes: usize) -> Option<usize> {
+    own_in(bytes, true, (SPACE.0, SPACE.0 + STRIDE))
+}
+
+/// [`own`] between `lowest` and `highest`.
+fn own_in(bytes: usize, card: bool, (lowest, highest): (usize, usize)) -> Option<usize> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    get()?;
     let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: (highest - 1) as *mut c_void,

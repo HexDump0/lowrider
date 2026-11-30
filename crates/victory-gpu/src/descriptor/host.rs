@@ -1777,6 +1777,7 @@ pub(crate) fn probe_view_limit() {
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
         victory_shader::emit::set_records(views - 1 - crate::records::RESERVED);
+        victory_shader::emit::set_records_copy(crate::records::copy_wanted());
         if fits(2 * victory_shader::emit::RECORD_TWINS) {
             victory_shader::emit::set_record_twins(victory_shader::emit::RECORD_TWINS);
         } else {

@@ -139,6 +139,12 @@ pub const RECORDS_SHAPES: u32 = 1 << 22;
 pub const RECORDS_REVISION: u32 = 10;
 pub const RECORD_TWINS: u32 = 1 << 21;
 pub const RECORD_PLACES: u32 = 1 << 22;
+/// The row of the records' table after its entries and shapes: where the
+/// host keeps a copy of the title's view heap on the card ([`records_copy`]).
+/// Words: the heap's first byte as a record locator (title address less
+/// [`RECORDS_SPACE`]), the heap's bytes (0: no copy, records are read in
+/// title memory), the copy's first byte as a locator, and 0.
+pub const RECORDS_COPY_ROW: u32 = RECORDS_ENTRIES + RECORDS_SHAPES;
 pub(crate) const RECORD_PLACE_SHIFT: u32 = 10;
 pub(crate) const RECORD_PLACE_MIX: [u32; 6] = [
     0x9E37_79B1,
@@ -292,6 +298,20 @@ pub fn records() -> u32 {
     }
     RECORDS.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+static RECORDS_COPY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host may keep a copy of the title's view
+/// heap on the card: records are read through [`RECORDS_COPY_ROW`].
+pub fn set_records_copy(on: bool) {
+    RECORDS_COPY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether records are read through the copy row ([`set_records_copy`]).
+pub fn records_copy() -> bool {
+    RECORDS_COPY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`RootType::Other`] user words the host fills with the console address
 /// of the bound view heap's (and sampler heap's) first descriptor, low 32
 /// bits: a descriptor the code loads through an address it read from memory

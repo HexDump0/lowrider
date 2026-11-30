@@ -892,6 +892,7 @@ struct Lower<'a> {
     records_view: Option<V>,
     records_table: Option<V>,
     records_places: Option<V>,
+    records_copy: Option<[V; 4]>,
     record_slots: HashMap<(usize, V), V>,
     /// Slots found at places hashed from the key, and at places the record
     /// carries ([`Self::record_slot`]).
@@ -2381,14 +2382,16 @@ thread_local! {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start,
 /// what it writes for the console's own hardware, and whether the card runs
-/// the ray-tracing node test.
+/// the ray-tracing node test (bit 0) and records may be read in a copy of
+/// the view heap (bit 1, [`super::shader::records_copy`]; off leaves the key
+/// as it was).
 pub fn host_settings() -> [u32; 5] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
-        u32::from(host_bvh()),
+        u32::from(host_bvh()) | u32::from(super::shader::records_copy()) << 1,
     ]
 }
 
@@ -3206,6 +3209,7 @@ impl<'a> Lower<'a> {
             records_view: None,
             records_table: None,
             records_places: None,
+            records_copy: None,
             record_slots: HashMap::new(),
             #[cfg(test)]
             record_places_hashed: 0,
@@ -13278,9 +13282,39 @@ impl<'a> Lower<'a> {
             return words;
         }
         let h = self.records_handle();
-        let words = self.raw_words(h, locator);
+        let at = if super::shader::records_copy() {
+            self.records_copied(locator)
+        } else {
+            locator
+        };
+        let words = self.raw_words(h, at);
         self.record_loads.insert(key, words);
         words
+    }
+
+    /// Where the record at `locator` is read: in the host's copy of the
+    /// title's view heap on the card if it holds one of that heap
+    /// ([`super::shader::RECORDS_COPY_ROW`]: the heap's first locator, its
+    /// bytes, the copy's first locator), else in title memory.
+    fn records_copied(&mut self, locator: V) -> V {
+        let [from, bytes, to, _] = match self.records_copy {
+            Some(words) => words,
+            None => {
+                // Once, in the entry block: the same row for every lane.
+                let table = self.records_table_handle();
+                let here = std::mem::replace(&mut self.cur, self.s.entry);
+                let row = self.s.m.i32(super::shader::RECORDS_COPY_ROW * 16);
+                let words = self.raw_words(table, row);
+                self.cur = here;
+                self.records_copy = Some(words);
+                words
+            }
+        };
+        let c = self.cur;
+        let within = self.s.m.bin(c, Bin::Sub, locator, from);
+        let held = self.s.m.cmp(c, pred::IULT, within, bytes);
+        let copied = self.s.m.bin(c, Bin::Add, within, to);
+        self.s.m.select(c, held, copied, locator)
     }
 
     fn records_table_handle(&mut self) -> V {
