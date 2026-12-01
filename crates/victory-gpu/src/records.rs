@@ -951,17 +951,22 @@ pub(crate) fn round(required: bool) {
     }
 }
 
-/// `VICTORY_RECORDS_COPY=1`: the card reads the records of the title's view
-/// heap whose slots are marked (`crate::port_descriptors`) in a copy of ours
-/// on the card, brought up to date in each round with the slots marked and
-/// audited, instead of in title memory, which stays in RAM while the title
-/// writes it (every view a shader takes starts with that read).
+/// The card reads the records of the title's view heap whose slots are
+/// marked (`crate::port_descriptors`) in a copy of ours on the card, brought
+/// up to date in each round with the slots marked and audited, instead of in
+/// title memory, which stays in RAM while the title writes it (every view a
+/// shader takes starts with that read). It saved 12 % of the time of the
+/// title's dispatches behind a waiting barrier in one diagnostics run
+/// (`docs/ARCHITECTURE-PERF.md`, section 9). On unless
+/// `VICTORY_RECORDS_COPY=0`.
 pub(crate) fn copy_wanted() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
-        let on = std::env::var_os("VICTORY_RECORDS_COPY").is_some_and(|v| v == "1");
+        let on = std::env::var_os("VICTORY_RECORDS_COPY").is_none_or(|v| v != "0");
         if on {
+            tracing::info!("records: the card reads the view heap's records in a copy on the card");
+        } else {
             tracing::info!(
-                "records: VICTORY_RECORDS_COPY=1, the card reads the view heap's records in a copy on the card"
+                "records: VICTORY_RECORDS_COPY=0, the card reads the view heap's records in title memory"
             );
         }
         on
