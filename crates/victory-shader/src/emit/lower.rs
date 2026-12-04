@@ -13282,14 +13282,23 @@ impl<'a> Lower<'a> {
             return words;
         }
         let h = self.records_handle();
-        let at = if super::shader::records_copy() {
-            self.records_copied(locator)
-        } else {
-            locator
-        };
+        let at = self.record_at(locator);
         let words = self.raw_words(h, at);
         self.record_loads.insert(key, words);
         words
+    }
+
+    /// Where the record at `locator` is read, every word of its 32-byte
+    /// slot: the words that name the view and the places or the range it
+    /// carries after them. The host's copy holds whole slots
+    /// (`records::round`), so what a record carries is read where its own
+    /// words are, and title memory's table pages need not be shown for it.
+    fn record_at(&mut self, locator: V) -> V {
+        if super::shader::records_copy() {
+            self.records_copied(locator)
+        } else {
+            locator
+        }
     }
 
     /// Where the record at `locator` is read: in the host's copy of the
@@ -13423,7 +13432,8 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let at = k(self, RECORD_RANGE_AT);
-        let at = self.s.m.bin(c, Bin::Add, locator, at);
+        let from = self.record_at(locator);
+        let at = self.s.m.bin(c, Bin::Add, from, at);
         let [start, carried_len, held_first, held_second] = self.raw_words(h, at);
         // A constant buffer view (kind 1): the address and the size code
         // its record names (`constant_words` on the host).
@@ -13564,10 +13574,11 @@ impl<'a> Lower<'a> {
     /// 16 bytes (a record no host wrote finds no slot there).
     fn carried_places(&mut self, locator: V) -> [V; 2] {
         use super::shader::{RECORD_PLACES, RECORD_PLACES_AT};
-        let c = self.cur;
         let h = self.records_handle();
+        let from = self.record_at(locator);
+        let c = self.cur;
         let k = self.s.m.i32(RECORD_PLACES_AT);
-        let at = self.s.m.bin(c, Bin::Add, locator, k);
+        let at = self.s.m.bin(c, Bin::Add, from, k);
         let (u, mask, al) = (
             self.s.m.undef(self.s.t.i32),
             self.s.m.i8(3),
