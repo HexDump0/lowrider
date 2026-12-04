@@ -918,13 +918,7 @@ pub(crate) fn round(required: bool) {
                     let (from, bytes) = (u64::from(first) * 32, (end - first) as usize * 32);
                     // SAFETY: the title's heap and our copy of it, both as
                     // long as `count` records.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            (start + from) as *const u8,
-                            (at + from as usize) as *mut u8,
-                            bytes,
-                        )
-                    };
+                    unsafe { copy_slots((start + from) as usize, at + from as usize, bytes) };
                 }
                 for index in first..end {
                     if let Some(cell) = cells.get(index as usize) {
@@ -948,6 +942,26 @@ pub(crate) fn round(required: bool) {
         REST.store(rest, Relaxed);
         STEP.fetch_add(1, Relaxed);
         c.reclaim(AUDIT, rest, c.long(rest));
+    }
+}
+
+/// Copies `bytes` of view records (32-byte slots) from `from` to `to`, a
+/// slot in one 32-byte load and one 32-byte store: a record the title or
+/// the host stores whole is never taken as the head of one record beside
+/// what another carried in words 4 to 7. As fast as one copy of the run
+/// (262,144 slots in 0.135 ms against 0.141, RAM to RAM, on the Ryzen 7
+/// 7800X3D; `docs/RESEARCH-SHADERS-RDNA2-RDNA3.md`, section 4).
+///
+/// # Safety
+/// Both ranges are `bytes` long, a multiple of 32, and do not overlap.
+unsafe fn copy_slots(from: usize, to: usize, bytes: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+    for at in (0..bytes).step_by(32) {
+        // SAFETY: the caller's; AVX is part of the build's target.
+        unsafe {
+            let slot = _mm256_loadu_si256((from + at) as *const __m256i);
+            _mm256_storeu_si256((to + at) as *mut __m256i, slot);
+        }
     }
 }
 
@@ -1026,7 +1040,7 @@ fn heap_copy(start: u64, count: u32) -> Option<usize> {
     let to = locator(at as u64)?;
     crate::um::mirror_at(at as u64, bytes as u64)?;
     // SAFETY: the title's heap of `count` records, and our copy as long.
-    unsafe { std::ptr::copy_nonoverlapping(start as *const u8, at as *mut u8, bytes) };
+    unsafe { copy_slots(start as usize, at, bytes) };
     let words = [from, size, to, 0];
     // SAFETY: the table's row past its entries and shapes.
     unsafe { ((row.data + ROWS * ROW) as *mut [u32; 4]).write_volatile(words) };

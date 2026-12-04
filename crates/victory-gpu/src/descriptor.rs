@@ -1171,11 +1171,14 @@ fn record(handle: u64, view: View) {
     if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
         let [i, generation] = words_for(view.clone());
         let mut word = crate::records::describe(&view, i, generation);
-        // Words 4 to 7 first: a shader that reads them never meets the new
-        // key beside an old record's. A buffer's range
+        // The whole 32-byte slot in one store: this fork's shaders read the
+        // record in a copy that is brought up to date slot by slot
+        // (`records::round`), and a slot taken between a store of words 4 to
+        // 7 and a store of the head would show a new key beside an old
+        // record's places or range. Words 4 to 7: a buffer's range
         // (`VICTORY_RECORD_RANGES`), else the places of its key
-        // (`VICTORY_RECORD_PLACES`).
-        match carry_ranges()
+        // (`VICTORY_RECORD_PLACES`) and what words 6 and 7 held.
+        let tail = match carry_ranges()
             .then(|| crate::records::carried_range(&view))
             .flatten()
         {
@@ -1183,11 +1186,16 @@ fn record(handle: u64, view: View) {
                 let (tail, high) =
                     victory_shader::emit::record_range_words(i, generation, start, len);
                 word |= high;
-                put_record_range(handle, tail);
+                tail
             }
-            None => put_record_places(handle, i, generation),
-        }
-        put_record(handle, [VIEW_TAG, i, generation, word]);
+            None => {
+                let places = victory_shader::emit::record_place_offsets(i, generation);
+                // SAFETY: a view's slot is 32 bytes.
+                let rest = unsafe { ((handle + 24) as *const [u32; 2]).read_unaligned() };
+                [places[0], places[1], rest[0], rest[1]]
+            }
+        };
+        put_whole_record(handle, [VIEW_TAG, i, generation, word], tail);
         mirror(handle);
         return;
     }
@@ -1204,26 +1212,21 @@ pub(crate) fn put_record(handle: u64, words: [u32; 4]) {
     unsafe { (handle as *mut [u32; 4]).write_unaligned(words) };
 }
 
-/// Words 4 and 5 of the view record at `handle` (a 32-byte slot): where the
-/// table of the views' slots holds its key `(i, generation)`
-/// ([`victory_shader::emit::record_place_offsets`]). A function of the key:
-/// every copy of the record (the title copies descriptors whole) stays right.
+/// The whole view record at `handle` (a 32-byte slot) in one 32-byte store
+/// (the build is x86-64-v3): no reader of whole slots sees the head of one
+/// record beside what another carried.
 #[cfg(windows)]
-pub(crate) fn put_record_places(handle: u64, i: u32, generation: u32) {
-    let places = victory_shader::emit::record_place_offsets(i, generation);
-    let at = handle + u64::from(victory_shader::emit::RECORD_PLACES_AT);
-    unsafe { (at as *mut [u32; 2]).write_unaligned(places) };
-}
-
-/// Words 4 to 7 of the view record at `handle` (a 32-byte slot): the range
-/// of its buffer view and its key
-/// ([`victory_shader::emit::record_range_words`]). A function of the key
-/// and its view: every whole copy of the record stays right, and a shader
-/// tells words a copy of half of another record left there by the key.
-#[cfg(windows)]
-pub(crate) fn put_record_range(handle: u64, tail: [u32; 4]) {
-    let at = handle + u64::from(victory_shader::emit::RECORD_RANGE_AT);
-    unsafe { (at as *mut [u32; 4]).write_unaligned(tail) };
+fn put_whole_record(handle: u64, head: [u32; 4], tail: [u32; 4]) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+    let words = [
+        head[0], head[1], head[2], head[3], tail[0], tail[1], tail[2], tail[3],
+    ];
+    // SAFETY: eight words of ours, and a view's slot of 32 bytes; AVX is
+    // part of the build's target.
+    unsafe {
+        let v = _mm256_loadu_si256(words.as_ptr().cast::<__m256i>());
+        _mm256_storeu_si256(handle as *mut __m256i, v);
+    }
 }
 
 /// Whether view records carry their buffers' ranges
