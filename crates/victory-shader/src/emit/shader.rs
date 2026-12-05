@@ -432,6 +432,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Every heap index counts as non-uniform: console wave32 programs in host waves of 64,
+    /// where a scalar register (one per console wave) may differ in the two halves.
+    pub subwaves: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -493,6 +496,7 @@ impl Shader {
             mesh_emu_srv: None,
             flags: 0,
             nonuniform_handles: 0,
+            subwaves: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -785,6 +789,7 @@ impl Shader {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
+        let nonuniform = nonuniform || self.subwaves;
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded {

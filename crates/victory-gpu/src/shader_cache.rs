@@ -148,6 +148,11 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    // Console wave32 programs in host waves of 64 (a host without 32-lane
+    // waves): only there, so that other hosts' translations stay valid.
+    if victory_shader::emit::host_min_wave() >= 64 {
+        hash.update(b"wave32 in host waves of 64");
+    }
     let records = victory_shader::emit::records();
     if records != 0 {
         hash.update(b"records");

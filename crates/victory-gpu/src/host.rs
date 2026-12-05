@@ -860,6 +860,7 @@ fn create() -> windows::core::Result<Host> {
                 "host wave lanes"
             );
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            victory_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(

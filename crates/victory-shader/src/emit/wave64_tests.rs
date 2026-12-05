@@ -321,12 +321,54 @@ fn some_lane_of_a_mask_is_a_number_the_whole_wave_agrees_on() {
     }
 }
 
+/// A wave32 program on a host of 64-lane waves only (Polaris): host lanes 0..31 are one
+/// console wave and 32..63 the next, and what a lane reads of its wave stays in its half.
+/// 48 threads: a whole console wave and one of 16. Each thread stores its console lane
+/// (`v_mbcnt`), its wave's first thread (`v_readfirstlane`) and its wave's lane count
+/// (`s_bcnt1` of EXEC) at its own dword.
+#[test]
+fn two_console_wave32_waves_share_a_host_wave_of_64_without_mixing() {
+    let threads = 48;
+    let native = native_of(
+        &[
+            0xD765_0001,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x7E0C_0500, // v_readfirstlane_b32 s6, v0
+            0xBE87_0F7E, // s_bcnt1_i32_b32 s7, exec_lo
+            0x8F06_9006, // s_lshl_b32 s6, s6, 16
+            0x8F07_8807, // s_lshl_b32 s7, s7, 8
+            0x8806_0706, // s_or_b32 s6, s6, s7
+            0x3804_0206, // v_or_b32 v2, s6, v1
+            0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+            0xE070_1000,
+            0x8002_0203, // buffer_store_dword v2, v3, s[8:11], 0 offen
+        ],
+        false,
+        threads,
+    );
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = on_64_lanes(&native, &p);
+    let Some(out) = dispatched_words(&shader, &[], threads) else {
+        return;
+    };
+    let want: Vec<u32> = (0..threads)
+        .map(|t| {
+            let first = t & !31;
+            let count = (threads - first).min(32);
+            first << 16 | count << 8 | t % 32
+        })
+        .collect();
+    assert_eq!(out, want);
+}
+
 /// `native` for a host of 64-lane waves.
 fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     let st = structure::structure(p).expect("structure");
     let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(p, native).expect("io::raise");
     let was = lower::TEST_HOST_WAVE.replace(Some(64));
+    // (a wave32 program then runs two console waves to a host wave)
+    let was_min = lower::TEST_MIN_WAVE.replace(Some(64));
     let lowered = lower::lower(&lower::Parts {
         native,
         p,
@@ -339,6 +381,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         mesh_stride: 0,
     });
     lower::TEST_HOST_WAVE.set(was);
+    lower::TEST_MIN_WAVE.set(was_min);
     let lowered = lowered.expect("lower");
     assert_eq!(lowered.wave_size, Some(64));
     let shader = HostShader {
@@ -1899,6 +1942,10 @@ fn partial_dispatch_cross_lane_ops_exclude_unlaunched_lanes() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else { return };
+    if !host.runs_wave32() {
+        eprintln!("no 32-lane waves on this adapter; skipped");
+        return;
+    }
     let (root, pso) = host.compute_pipeline(&shader).expect("32-lane pipeline");
     for (count, active) in [(10u32, 10usize), (45, 45), (0, 64)] {
         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
@@ -2164,6 +2211,11 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     // 64 threads in waves of 32: two console waves, and no LDS
     let native = native_of(&words, false, 64);
     let p = crate::spill::build(&native).expect("build");
-    let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
-    assert_eq!(wave, Some(32));
+    // (a host of 64-lane waves only runs the two console waves in one host wave of 64)
+    for (min, want) in [(32, 32), (64, 64)] {
+        lower::TEST_MIN_WAVE.set(Some(min));
+        let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
+        lower::TEST_MIN_WAVE.set(None);
+        assert_eq!(wave, Some(want), "host waves from {min}");
+    }
 }
