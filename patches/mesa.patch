@@ -1,3 +1,84 @@
+diff --git a/src/amd/vulkan/nir/radv_nir.h b/src/amd/vulkan/nir/radv_nir.h
+index b46406a..d510f30 100644
+--- a/src/amd/vulkan/nir/radv_nir.h
++++ b/src/amd/vulkan/nir/radv_nir.h
+@@ -53,7 +53,7 @@ bool radv_nir_lower_fs_intrinsics(nir_shader *nir, const struct radv_shader_stag
+ bool radv_nir_lower_fs_input_attachment(nir_shader *nir);
+ 
+ bool radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
+-                                   unsigned num_raster_vertices_per_prim);
++                                   unsigned num_raster_vertices_per_prim, enum amd_gfx_level gfx_level);
+ 
+ bool radv_nir_lower_intrinsics_early(nir_shader *nir, bool lower_view_index_to_zero);
+ 
+diff --git a/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c b/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c
+index 93e49da..accee13 100644
+--- a/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c
++++ b/src/amd/vulkan/nir/radv_nir_lower_fs_barycentric.c
+@@ -16,6 +16,7 @@ typedef struct {
+    bool dynamic_rasterization_samples;
+    unsigned num_rasterization_samples;
+    unsigned num_raster_vertices_per_prim;
++   bool provoking_vtx_known;
+ } lower_fs_barycentric_state;
+ 
+ static nir_def *
+@@ -141,11 +142,24 @@ lower_line(nir_builder *b, nir_def *p1, nir_def *p2)
+ }
+ 
+ static nir_def *
+-lower_triangle(nir_builder *b, nir_def *p1, nir_def *p2)
++lower_triangle(nir_builder *b, nir_def *p1, nir_def *p2, bool provoking_vtx_known)
+ {
+    nir_def *v0_bary[3], *v1_bary[3], *v2_bary[3];
+    nir_def *coords[3];
+ 
++   /* Before GFX10.3 the hardware gives the fragment shader no provoking vertex. The
++    * provoking vertex is stored as P0, so with the first vertex provoking (D3D's
++    * convention, which vkd3d-proton always selects) P0, P10 and P20 are the vertices in
++    * API order and the barycentrics need no rotation: they match the per-vertex inputs.
++    * The last-vertex convention is not supported there.
++    */
++   if (!provoking_vtx_known) {
++      coords[0] = nir_fsub(b, nir_fsub_imm(b, 1.0f, p2), p1);
++      coords[1] = p1;
++      coords[2] = p2;
++      return nir_vec(b, coords, 3);
++   }
++
+    /* Compute the provoking vertex ID:
+     *
+     * quad_id = thread_id >> 2
+@@ -218,7 +232,7 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
+          }
+          nir_push_else(b, if_line);
+          {
+-            res_triangle = lower_triangle(b, p1, p2);
++            res_triangle = lower_triangle(b, p1, p2, state->provoking_vtx_known);
+          }
+          nir_pop_if(b, if_line);
+ 
+@@ -239,7 +253,7 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
+             new_dest = lower_line(b, p1, p2);
+          } else {
+             assert(state->num_raster_vertices_per_prim == 3);
+-            new_dest = lower_triangle(b, p1, p2);
++            new_dest = lower_triangle(b, p1, p2, state->provoking_vtx_known);
+          }
+       }
+    }
+@@ -251,9 +265,10 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
+ 
+ bool
+ radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
+-                              unsigned num_raster_vertices_per_prim)
++                              unsigned num_raster_vertices_per_prim, enum amd_gfx_level gfx_level)
+ {
+    lower_fs_barycentric_state state = {
++      .provoking_vtx_known = gfx_level >= GFX10_3,
+       .dynamic_rasterization_samples = gfx_state->dynamic_rasterization_samples,
+       .num_rasterization_samples = gfx_state->ms.rasterization_samples,
+       .num_raster_vertices_per_prim = num_raster_vertices_per_prim,
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
 index 6abb751..1f9b641 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
@@ -159,6 +240,33 @@ index dcc1717..d1d3947 100644
     vk_rmv_log_cpu_map(&device->vk, radv_buffer_get_va(mem->bo), true);
     if (mem->vk.host_ptr == NULL)
        device->ws->buffer_unmap(device->ws, mem->bo, (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT));
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 56d2e23..75c57f5 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -719,7 +719,8 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .KHR_external_semaphore = true,
+       .KHR_external_semaphore_fd = true,
+       .KHR_format_feature_flags2 = true,
+-      .KHR_fragment_shader_barycentric = pdev->info.gfx_level >= GFX10_3,
++      /* Before GFX10.3, with the first vertex provoking only (radv_nir_lower_fs_barycentric). */
++      .KHR_fragment_shader_barycentric = pdev->info.gfx_level >= GFX8,
+       .KHR_fragment_shading_rate = pdev->info.gfx_level >= GFX10_3,
+       .KHR_get_memory_requirements2 = true,
+       .KHR_global_priority = true,
+diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipeline_graphics.c
+index ecb61e0..f58e14a 100644
+--- a/src/amd/vulkan/radv_pipeline_graphics.c
++++ b/src/amd/vulkan/radv_pipeline_graphics.c
+@@ -2550,7 +2550,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
+ 
+    if (stages[MESA_SHADER_FRAGMENT].nir) {
+       NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_fs_barycentric, gfx_state,
+-               num_raster_vertices_per_prim);
++               num_raster_vertices_per_prim, compiler_info->ac->gfx_level);
+ 
+       /* frag_depth = gl_FragCoord.z broadcasts to all samples of the fragment shader invocation,
+        * so only optimize it away if we know there is only one sample per invocation.
 diff --git a/src/amd/vulkan/radv_radeon_winsys.h b/src/amd/vulkan/radv_radeon_winsys.h
 index e200bcb..f50274d 100644
 --- a/src/amd/vulkan/radv_radeon_winsys.h
