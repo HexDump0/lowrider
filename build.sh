@@ -14,7 +14,16 @@ fi
 export CARGO_BUILD_TARGET=x86_64-pc-windows-msvc
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
-export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="${WINE_BIN:-wine}"
+runner="${WINE_BIN:-wine}"
+# cargo splits the runner on whitespace too (a Proton in "Proton - Experimental")
+if [[ "$runner" == *[[:space:]]* ]]; then
+  link="${XDG_CACHE_HOME:-$HOME/.cache}/victory-wine-$(printf %s "$runner" | sha1sum | cut -c1-8)"
+  [[ "$link" == *[[:space:]]* ]] && { echo "path to wine contains spaces and no space-free alias is possible: $runner"; exit 1; }
+  mkdir -p "$(dirname "$link")"
+  ln -sfn "$runner" "$link"
+  runner=$link
+fi
+export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="$runner"
 export WINESERVER="${WINESERVER:-${WINESERVER_BIN:-wineserver}}"
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d}"
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-cpu=x86-64-v3 -Clink-arg=/winsysroot:$sdk"
