@@ -99,6 +99,7 @@ fn shader(op: u32, wave64: bool) -> HostShader {
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views,
         half_views: l.half_views,
+        mesh_emulation: None,
     };
     // The root SRV in slot 2, and at most the slot-stride table beside it
     // (`SLOT_STRIDES`: the runtime stride a raw view's dword 1 is read from

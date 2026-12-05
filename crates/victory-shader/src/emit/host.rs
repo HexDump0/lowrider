@@ -277,6 +277,16 @@ impl Host {
         &self,
         stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
     ) -> Result<ID3D12RootSignature, String> {
+        self.root_signature_with(stages, &[])
+    }
+
+    /// [`Self::root_signature_for`] with `extra` parameters after the
+    /// stages' (an emulated mesh program's bindings of ours).
+    pub(crate) fn root_signature_with(
+        &self,
+        stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
+        extra: &[D3D12_ROOT_PARAMETER1],
+    ) -> Result<ID3D12RootSignature, String> {
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = stages
             .iter()
             .map(|&(s, vis)| D3D12_ROOT_PARAMETER1 {
@@ -319,6 +329,7 @@ impl Host {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
         }
+        params.extend_from_slice(extra);
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
         // SAFETY: the feature query writes the structure of the given size.
         // Older runtimes may not recognize OPTIONS19; that means no support.
@@ -752,6 +763,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
+        mesh_emulation: None,
     }
 }
 
@@ -788,6 +800,22 @@ pub struct Draw<'a> {
     pub mesh_groups: u32,
 }
 
+/// An emulated mesh program's compute half for [`Host::draw_emulated_mesh`]:
+/// its pipeline, and the parameters of its root that take the constants, the
+/// output and the counters (`b0`, `u0`, `u1` in [`super::MESH_EMU_SPACE`]).
+#[cfg(test)]
+pub struct EmulatedDraw<'a> {
+    pub root: &'a ID3D12RootSignature,
+    pub pso: &'a ID3D12PipelineState,
+    pub params: [u32; 3],
+    /// The draw root's parameter of the output (`t0`).
+    pub vs_param: u32,
+    pub groups: u32,
+    /// Groups take their slots from the counter (indirect executions).
+    pub counted: bool,
+    pub emulation: &'a super::MeshEmulation,
+}
+
 #[cfg(test)]
 impl Host {
     /// Draws one triangle into an RGBA32F target and returns its texels.
@@ -796,6 +824,29 @@ impl Host {
         root: &ID3D12RootSignature,
         pso: &ID3D12PipelineState,
         d: &Draw,
+    ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_impl(root, pso, d, None)
+    }
+
+    /// Runs an emulated mesh program's compute half for `e.groups` groups,
+    /// then draws what it wrote with `pso` (its pass-through vertex shader):
+    /// `d.mesh_groups` and `d.vertices` are not read.
+    pub fn draw_emulated_mesh(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Draw,
+        e: &EmulatedDraw,
+    ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_impl(root, pso, d, Some(e))
+    }
+
+    fn draw_impl(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Draw,
+        emulated: Option<&EmulatedDraw>,
     ) -> Result<Vec<[f32; 4]>, String> {
         let dev = &self.device;
         let (w, h) = d.size;
@@ -988,7 +1039,49 @@ impl Host {
                 Some(vb)
             };
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(sampler_heap.clone())]);
+            let emu_out = match emulated {
+                Some(e) => {
+                    let uav = |size: u64| D3D12_RESOURCE_DESC {
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..buf_desc(size)
+                    };
+                    let bytes = u64::from(e.emulation.group_stride_bytes) * u64::from(e.groups);
+                    let out = make(
+                        D3D12_HEAP_TYPE_DEFAULT,
+                        &uav(bytes.max(4)),
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        None,
+                    )?;
+                    let meta = make(
+                        D3D12_HEAP_TYPE_DEFAULT,
+                        &uav(256),
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        None,
+                    )?;
+                    list.SetComputeRootSignature(e.root);
+                    list.SetPipelineState(e.pso);
+                    let ctrl = [0, e.groups, u32::from(e.counted), 0];
+                    list.SetComputeRoot32BitConstants(e.params[0], 4, ctrl.as_ptr().cast(), 0);
+                    list.SetComputeRootUnorderedAccessView(e.params[1], out.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(e.params[2], meta.GetGPUVirtualAddress());
+                    list.Dispatch(e.groups, 1, 1);
+                    list.ResourceBarrier(&[transition(
+                        &out,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                    list.SetPipelineState(pso);
+                    let at = out.GetGPUVirtualAddress();
+                    keep.push(out);
+                    keep.push(meta);
+                    Some((at, e))
+                }
+                None => None,
+            };
             list.SetGraphicsRootSignature(root);
+            if let Some((at, e)) = emu_out {
+                list.SetGraphicsRootShaderResourceView(e.vs_param, at);
+            }
             for (param, arg) in &d.roots {
                 match arg {
                     Root::Constants(data) => list.SetGraphicsRoot32BitConstants(
@@ -1033,7 +1126,9 @@ impl Host {
                     }]),
                 );
             }
-            if d.mesh_groups > 0 {
+            if let Some((_, e)) = emu_out {
+                list.DrawInstanced(3 * e.emulation.max_primitives, e.groups, 0, 0);
+            } else if d.mesh_groups > 0 {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
             } else {

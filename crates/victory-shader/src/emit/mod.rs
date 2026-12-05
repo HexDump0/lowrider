@@ -130,8 +130,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, host_bvh, host_settings, quad_guard_on, set_host_bvh,
-    set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, emulate_mesh, host_bvh, host_settings, quad_guard_on, set_emulate_mesh,
+    set_host_bvh, set_host_max_wave, set_host_rdna, set_thread_max_wave,
 };
 pub use node_probe::{
     NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, bvh64_base_words,
@@ -140,7 +140,7 @@ pub use node_probe::{
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_PLACES_AT,
+    MESH_EMU_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_PLACES_AT,
     RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, RECORD_TAG,
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
@@ -367,6 +367,35 @@ pub struct HostShader {
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
     pub half_views: Vec<(u8, u32)>,
+    /// A mesh program translated for a host without mesh shaders
+    /// ([`set_emulate_mesh`]): `dxil` is then a compute program writing its
+    /// group's primitives and vertices to a buffer, and this the vertex
+    /// shader that draws them.
+    pub mesh_emulation: Option<MeshEmulation>,
+}
+
+/// The draw half of an emulated mesh program (`lower::mesh_emu_vs`).
+///
+/// The compute half's bindings, in [`MESH_EMU_SPACE`]: constants `b0` (the
+/// group its dispatch starts at, the group slots the output holds, 1 when a
+/// group takes its slot from the counter at byte 4 of `u1` instead of its
+/// group id), the output buffer `u0` and the counters `u1`. Group slot `g` is
+/// `group_stride_bytes` at `g * group_stride_bytes`. The vertex shader reads
+/// the output as `t0`: draw `3 * max_primitives` vertices an instance, one
+/// instance a group slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshEmulation {
+    pub vs_dxil: Vec<u8>,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub group_stride_bytes: u32,
+}
+
+impl MeshEmulation {
+    /// The group slots a buffer of `bytes` holds.
+    pub fn capacity(&self, bytes: u64) -> u32 {
+        u32::try_from(bytes / u64::from(self.group_stride_bytes.max(1))).unwrap_or(u32::MAX)
+    }
 }
 
 impl HostShader {
@@ -1013,6 +1042,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
+        mesh_emulation: l.mesh_emulation,
     };
     Ok((shader, wave_size))
 }
@@ -1924,6 +1954,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            mesh_emulation: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1937,6 +1968,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
+                mesh_emulation: None,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2823,6 +2855,169 @@ mod tests {
         }
     }
 
+    /// Runs `f` with mesh programs translated for a host without mesh
+    /// shaders (`lower::emulate_mesh`), on this thread.
+    fn emulated<T>(f: impl FnOnce() -> T) -> T {
+        super::lower::TEST_EMULATE_MESH.set(Some(true));
+        let out = f();
+        super::lower::TEST_EMULATE_MESH.set(None);
+        out
+    }
+
+    /// With mesh shaders emulated, a mesh program translates to a compute
+    /// program and a pass-through vertex shader, both of which dxil.dll,
+    /// where there is one, takes. A group's slot is its 32 primitive words,
+    /// then its 32 vertices of one float4 position each; no per-primitive
+    /// outputs. Without emulation the same program is a mesh shader.
+    #[test]
+    fn emulated_mesh_programs_translate_to_compute_and_a_vertex_shader() {
+        #[cfg(windows)]
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        )
+        .ok();
+        for prim in [
+            TRIANGLE,
+            TRIANGLE | EDGE_FLAGS,
+            TRIANGLE | EDGE_FLAGS | CULL,
+        ] {
+            let ms = emulated(|| triangle_mesh(prim)).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            let emu = ms
+                .mesh_emulation
+                .as_ref()
+                .unwrap_or_else(|| panic!("{prim:#x}: no draw half"));
+            assert_eq!((emu.max_vertices, emu.max_primitives), (32, 32));
+            assert_eq!(emu.group_stride_bytes, 4 * 32 + 16 * 32);
+            assert_eq!(emu.capacity(u64::from(emu.group_stride_bytes) * 3 + 5), 3);
+            #[cfg(windows)]
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut ms.dxil.clone())
+                    .unwrap_or_else(|e| panic!("{prim:#x}, compute half: {e}"));
+                v.validate(&mut emu.vs_dxil.clone())
+                    .unwrap_or_else(|e| panic!("{prim:#x}, vertex shader: {e}"));
+            }
+        }
+        let native = triangle_mesh(TRIANGLE).unwrap();
+        assert!(native.mesh_emulation.is_none());
+    }
+
+    /// The emulated triangle mesh program on the host GPU and on WARP: the
+    /// compute half writes three groups' primitives and vertices to their
+    /// slots, found by group id or by the counter (an indirect execution),
+    /// and the pass-through vertex shader draws them: the triangle covers
+    /// the target with or without edge flags, and with the culling bit
+    /// nothing is lit. Hosts without mesh shaders (AMD Polaris) run it too.
+    #[test]
+    #[cfg(windows)]
+    fn emulated_mesh_triangles_draw_on_the_host() {
+        use super::host::{Draw, EmulatedDraw, Host};
+        use windows::Win32::Graphics::Direct3D12::*;
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ps = constant_color();
+        let view = |kind, register, visibility| D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: register,
+                    RegisterSpace: super::MESH_EMU_SPACE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            ShaderVisibility: visibility,
+        };
+        let constants = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: super::MESH_EMU_SPACE,
+                    Num32BitValues: 4,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            for (prim, culled) in [
+                (TRIANGLE, false),
+                (TRIANGLE | EDGE_FLAGS, false),
+                (TRIANGLE | EDGE_FLAGS | CULL, true),
+            ] {
+                let ms = emulated(|| triangle_mesh(prim)).unwrap();
+                let emu = ms.mesh_emulation.clone().unwrap();
+                // User data is parameter 0 (the program reads no root views).
+                let cs_root = host
+                    .root_signature_with(
+                        &[(&ms, D3D12_SHADER_VISIBILITY_ALL)],
+                        &[
+                            constants,
+                            view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, D3D12_SHADER_VISIBILITY_ALL),
+                            view(D3D12_ROOT_PARAMETER_TYPE_UAV, 1, D3D12_SHADER_VISIBILITY_ALL),
+                        ],
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: compute root: {e}"));
+                let cs = host
+                    .compute_pipeline_with(&cs_root, &ms.dxil)
+                    .unwrap_or_else(|e| panic!("{label}: compute half: {e}"));
+                let root = host
+                    .root_signature_with(
+                        &[],
+                        &[view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, D3D12_SHADER_VISIBILITY_VERTEX)],
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: draw root: {e}"));
+                let pso = host
+                    .pipeline_with(&root, &emu.vs_dxil, &ps)
+                    .unwrap_or_else(|e| panic!("{label}: draw half: {e}"));
+                for counted in [false, true] {
+                    let texels = host
+                        .draw_emulated_mesh(
+                            &root,
+                            &pso,
+                            &Draw {
+                                roots: vec![],
+                                textures: &[],
+                                samplers: &[],
+                                vertices: &[],
+                                stride: 0,
+                                size: (16, 16),
+                                mesh_groups: 0,
+                            },
+                            &EmulatedDraw {
+                                root: &cs_root,
+                                pso: &cs,
+                                params: [1, 2, 3],
+                                vs_param: 0,
+                                groups: 3,
+                                counted,
+                                emulation: &emu,
+                            },
+                        )
+                        .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                    let lit = texels.iter().filter(|t| t[3] != 0.0).count();
+                    if culled {
+                        assert_eq!(lit, 0, "{label}, {prim:#x}: a culled triangle lit texels");
+                        continue;
+                    }
+                    assert!(
+                        texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
+                        "{label}, {prim:#x}, counted {counted}: {lit} of 256 texels lit"
+                    );
+                }
+            }
+            eprintln!("{label}: emulated mesh triangles drew");
+            ran += 1;
+        }
+        if ran == 0 {
+            eprintln!("no SM 6.6 device; skipped");
+        }
+    }
+
     /// A pixel shader interpolating at sample positions (PERSP_SAMPLE
     /// barycentrics, `SPI_PS_INPUT_ADDR` bit 0) runs at sample frequency:
     /// DXC's PSV0 says so in PSInfo.SampleFrequency (runtime info byte 1)
@@ -3076,6 +3271,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             half_views: l.half_views,
+            mesh_emulation: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3246,6 +3442,7 @@ mod tests {
                 root_uavs: l.root_uavs.clone(),
                 root_indexed_views: Vec::new(),
                 half_views: l.half_views.clone(),
+                mesh_emulation: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3727,6 +3924,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            mesh_emulation: None,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

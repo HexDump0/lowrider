@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const FORMAT: u32 = 3;
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, MeshEmulation, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -127,6 +127,11 @@ fn build() -> [u8; 32] {
         // (`VICTORY_RECORD_RANGES`): likewise only when on.
         if victory_shader::emit::records_carry_ranges() {
             bytes.extend_from_slice(b"record ranges carried\0");
+        }
+        // Mesh programs translated as compute (a host without mesh
+        // shaders): likewise only when on.
+        if victory_shader::emit::emulate_mesh() {
+            bytes.extend_from_slice(b"mesh emulated\0");
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
@@ -433,6 +438,19 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
+    // An emulated mesh program's draw half, after the rest: entries without
+    // one read as before (emulated translations have keys of their own).
+    match &s.mesh_emulation {
+        None => {}
+        Some(e) => {
+            word(&mut out, 1);
+            word(&mut out, e.vs_dxil.len() as u32);
+            out.extend(&e.vs_dxil);
+            for v in [e.max_vertices, e.max_primitives, e.group_stride_bytes] {
+                word(&mut out, v);
+            }
+        }
+    }
     out
 }
 
@@ -508,6 +526,16 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     for _ in 0..n {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mesh_emulation = match if r.0.is_empty() { 0 } else { r.word()? } {
+        0 => None,
+        1 => Some(MeshEmulation {
+            vs_dxil: r.list()?,
+            max_vertices: r.word()?,
+            max_primitives: r.word()?,
+            group_stride_bytes: r.word()?,
+        }),
+        _ => return None,
+    };
     r.0.is_empty().then_some((
         HostShader {
             stage,
@@ -520,6 +548,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             root_uavs,
             root_indexed_views,
             half_views,
+            mesh_emulation,
         },
         made_by,
     ))
@@ -557,6 +586,7 @@ mod tests {
                 shift: 5,
             }],
             half_views: vec![(0, 8), (4, 0)],
+            mesh_emulation: None,
         }
     }
 

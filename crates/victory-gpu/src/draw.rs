@@ -22,7 +22,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
-use crate::pipeline::host::HostPipeline;
+use crate::pipeline::host::{EmulatedMesh, HostPipeline};
 
 #[cfg(feature = "diagnostics")]
 mod tiled;
@@ -531,6 +531,10 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// Where [`Self::bind`] sets root arguments when not on the side it reads
+    /// the title's from: an emulated mesh program's stage reads the
+    /// graphics side and runs as compute (`Some(true)`).
+    bind_to: Option<bool>,
     host_heaps: [usize; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -1328,6 +1332,12 @@ impl State {
         }
     }
 
+    /// Whether [`Self::bind`] sets compute root arguments, for a program
+    /// whose arguments come from the compute side or not (`bind_to`).
+    fn dst(&self, compute: bool) -> bool {
+        self.bind_to.unwrap_or(compute)
+    }
+
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
         if compute {
             &mut self.compute
@@ -2062,16 +2072,17 @@ impl State {
         };
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        let to = self.dst(compute);
+        if self.host_roots[usize::from(to)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
-                if compute {
+                if to {
                     l.SetComputeRootSignature(&p.root);
                 } else {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
+            self.host_roots[usize::from(to)] = root;
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2232,7 +2243,7 @@ impl State {
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
-                    if compute {
+                    if self.dst(compute) {
                         l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     } else {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
@@ -2247,7 +2258,7 @@ impl State {
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
                             unsafe {
-                                if compute {
+                                if self.dst(compute) {
                                     l.SetComputeRootShaderResourceView(param, m.directory);
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, m.directory);
@@ -2263,7 +2274,7 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
-                                if compute {
+                                if self.dst(compute) {
                                     l.SetComputeRootShaderResourceView(param, gpu);
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
@@ -2311,7 +2322,7 @@ impl State {
                     }
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
-                        match (compute, srv) {
+                        match (self.dst(compute), srv) {
                             (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
                             (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
                             (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
@@ -2330,7 +2341,7 @@ impl State {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
-                            if compute {
+                            if self.dst(compute) {
                                 l.SetComputeRootUnorderedAccessView(param, m.faults);
                             } else {
                                 l.SetGraphicsRootUnorderedAccessView(param, m.faults);
@@ -3002,7 +3013,7 @@ impl State {
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
-            if compute {
+            if self.dst(compute) {
                 list.list.SetComputeRootDescriptorTable(param, handle);
             } else {
                 list.list.SetGraphicsRootDescriptorTable(param, handle);
@@ -3084,7 +3095,7 @@ impl State {
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
-            if compute {
+            if self.dst(compute) {
                 list.list.SetComputeRootDescriptorTable(param, handle);
             } else {
                 list.list.SetGraphicsRootDescriptorTable(param, handle);
@@ -5155,6 +5166,18 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if let Some(p) = self.draw_pipeline()
+            && let Some(emu) = p.mesh_emu.as_deref()
+        {
+            if self.dispatch_emulated_mesh(list, p, emu, x) {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -5198,6 +5221,212 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Binds an emulated mesh program's compute half: its stage's
+    /// bindings read from the title's graphics state, as the mesh stage's
+    /// would be, set on the compute root.
+    fn bind_emulated(&mut self, list: &HostList, emu: &EmulatedMesh) -> bool {
+        self.bind_to = Some(true);
+        let bound = self.bind(list, &emu.cs, false);
+        self.bind_to = None;
+        bound
+    }
+
+    /// [`Self::dispatch_mesh`] on a host without mesh shaders
+    /// (`crate::pipeline::host::EmulatedMesh`): the program runs as compute
+    /// over as many groups as the output holds at a time, each chunk drawn
+    /// by its pass-through vertex shader, one instance a group. The groups
+    /// see their ids from the dispatch's first on (the constants' first
+    /// word). After the RX 580 fork of VIctory (bymsec/victory-rx580).
+    fn dispatch_emulated_mesh(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emu: &EmulatedMesh,
+        x: u32,
+    ) -> bool {
+        if x == 0 {
+            return true;
+        }
+        let Some(bufs) = crate::host::host().and_then(|h| h.mesh_emu_buffers()) else {
+            return false;
+        };
+        let capacity = emu.capacity(bufs.out_size).min(65_535);
+        if capacity == 0 {
+            once!(
+                emu.group_stride_bytes,
+                "an emulated mesh group larger than the output buffer (VICTORY_MESH_SLOT_MB): not drawn"
+            );
+            return false;
+        }
+        // (As the native path: the host takes 65,535 groups in a dimension.)
+        if x > 65_535 {
+            once!(x, "a mesh dispatch of more groups than the host takes: cut");
+        }
+        let x = x.min(65_535);
+        let l = &list.list;
+        let mut done = 0;
+        while done < x {
+            let chunk = (x - done).min(capacity);
+            if !self.bind_emulated(list, emu) {
+                return false;
+            }
+            let ctrl = [done, capacity, 0, 0];
+            // SAFETY: an open list with the compute half bound; the buffers
+            // live as long as the process.
+            unsafe {
+                l.SetComputeRoot32BitConstants(emu.ctrl_param, 4, ctrl.as_ptr().cast(), 0);
+                l.SetComputeRootUnorderedAccessView(emu.out_param, bufs.out_gpu);
+                l.SetComputeRootUnorderedAccessView(emu.meta_param, bufs.meta_gpu);
+                l.Dispatch(chunk, 1, 1);
+                l.ResourceBarrier(&[crate::host::transition(
+                    &bufs.out,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+            let drawn = self.prepare_for(list, false, true);
+            if drawn {
+                // SAFETY: an open list with the draw half bound.
+                unsafe {
+                    l.SetGraphicsRootShaderResourceView(emu.vs_param, bufs.out_gpu);
+                    l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                    l.DrawInstanced(emu.vertices(), chunk, 0, 0);
+                }
+            }
+            // SAFETY: an open list; the output back to unordered access.
+            unsafe {
+                l.ResourceBarrier(&[crate::host::transition(
+                    &bufs.out,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+            if self.topology_set {
+                self.set_topology(list, self.topology);
+            }
+            if !drawn {
+                return false;
+            }
+            done += chunk;
+        }
+        self.drew(list, Some(&emu.cs));
+        self.drew(list, Some(p));
+        true
+    }
+
+    /// An indirect execution of mesh records ([`Self::execute_indirect`],
+    /// clamped at `at` in `bounded`) on a host without mesh shaders: the
+    /// records' groups run as compute, each taking its slot from the counter
+    /// that is the instance count of the draw arguments after (byte 4 of
+    /// `meta`, its first word the vertices of a group); a group past the
+    /// output's slots writes nothing and leaves the count at the slots.
+    /// Then one indirect draw of the slots taken.
+    #[allow(clippy::too_many_arguments)]
+    fn indirect_emulated_mesh(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emu: &EmulatedMesh,
+        (bounded, at): (&ID3D12Resource, u64),
+        (stride, max): (u32, u32),
+        count: Option<(&ID3D12Resource, u64)>,
+    ) -> bool {
+        const DRAW: u32 = 0;
+        const DISPATCH: u32 = 2;
+        let Some(bufs) = crate::host::host().and_then(|h| h.mesh_emu_buffers()) else {
+            return false;
+        };
+        let capacity = emu.capacity(bufs.out_size);
+        if capacity == 0 {
+            once!(
+                emu.group_stride_bytes,
+                "an emulated mesh group larger than the output buffer (VICTORY_MESH_SLOT_MB): not drawn"
+            );
+            return false;
+        }
+        let (Some(dispatch), Some(draw)) = (host_signature(DISPATCH, stride), host_signature(DRAW, 16))
+        else {
+            return false;
+        };
+        let l = &list.list;
+        let primitives = emu.max_primitives.clamp(1, 256);
+        // SAFETY: an open list; `meta` is in the copy state between uses.
+        unsafe {
+            l.CopyBufferRegion(&bufs.meta, 0, &bufs.templates, 16 * u64::from(primitives - 1), 16);
+            l.ResourceBarrier(&[crate::host::transition(
+                &bufs.meta,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        let mut drawn = self.bind_emulated(list, emu);
+        if drawn {
+            let ctrl = [0, capacity, 1, 0];
+            // SAFETY: an open list with the compute half bound; the clamped
+            // records and the count are kept by the list.
+            unsafe {
+                l.SetComputeRoot32BitConstants(emu.ctrl_param, 4, ctrl.as_ptr().cast(), 0);
+                l.SetComputeRootUnorderedAccessView(emu.out_param, bufs.out_gpu);
+                l.SetComputeRootUnorderedAccessView(emu.meta_param, bufs.meta_gpu);
+                l.ExecuteIndirect(
+                    &dispatch,
+                    max,
+                    bounded,
+                    at,
+                    count.map(|(b, _)| b),
+                    count.map_or(0, |(_, at)| at),
+                );
+            }
+        }
+        // SAFETY: an open list.
+        unsafe {
+            l.ResourceBarrier(&[
+                crate::host::transition(
+                    &bufs.out,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                ),
+                crate::host::transition(
+                    &bufs.meta,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                ),
+            ]);
+        }
+        drawn = drawn && self.prepare_for(list, false, true);
+        if drawn {
+            // SAFETY: an open list with the draw half bound.
+            unsafe {
+                l.SetGraphicsRootShaderResourceView(emu.vs_param, bufs.out_gpu);
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                l.ExecuteIndirect(&draw, 1, &bufs.meta, 0, None, 0);
+            }
+        }
+        // SAFETY: an open list; both back to their states between uses.
+        unsafe {
+            l.ResourceBarrier(&[
+                crate::host::transition(
+                    &bufs.out,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+                crate::host::transition(
+                    &bufs.meta,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ),
+            ]);
+        }
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        if drawn {
+            self.drew(list, Some(&emu.cs));
+            self.drew(list, Some(p));
+        }
+        drawn
     }
 
     /// The walls trace (`crate::host::walls_trace`): one log line per
@@ -5855,6 +6084,24 @@ impl State {
                 (bounded, 0)
             }
         };
+        if kind == MESH
+            && let Some(emu) = p.mesh_emu.as_deref()
+        {
+            let ran = self.indirect_emulated_mesh(
+                list,
+                p,
+                emu,
+                (&bounded, at),
+                (stride, max),
+                counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+            );
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                why("emulated mesh not drawn");
+            }
+            return ran;
+        }
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),

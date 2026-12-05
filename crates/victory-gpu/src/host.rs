@@ -866,6 +866,22 @@ fn create() -> windows::core::Result<Host> {
                 amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64,
             );
         }
+        // Mesh programs as compute and a vertex shader on a card without mesh
+        // shaders (`VICTORY_MESH_EMULATE`: 1 also with them, 0 never), before
+        // any program is translated: the translation and its cache key
+        // depend on it.
+        let native_mesh = mesh_support(&device);
+        let emulate_mesh = match std::env::var("VICTORY_MESH_EMULATE").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => !native_mesh,
+        };
+        victory_shader::emit::set_emulate_mesh(emulate_mesh);
+        tracing::info!(
+            native = native_mesh,
+            emulated = emulate_mesh,
+            "mesh programs (VICTORY_MESH_EMULATE)"
+        );
         // The console's ray-tracing node test by the card's own instruction,
         // over title memory where the title has it: with the structures in
         // place, on a card and a driver that have it (`VICTORY_BVH_HARDWARE=0`:
@@ -3804,37 +3820,111 @@ fn read_backs(list: &HostList) {
     }
 }
 
+/// What emulated mesh programs write and their draws read
+/// (`crate::pipeline::host::EmulatedMesh`): one set, each use of it ordered
+/// by barriers in its list. After the RX 580 fork of VIctory
+/// (bymsec/victory-rx580), whose 8 MiB output dropped the groups past it
+/// (models came and went) until it was made 32 MiB.
+pub(crate) struct MeshEmuBuffers {
+    /// Group slots ([`Host::mesh_emu_buffers`] for its size).
+    pub(crate) out: ID3D12Resource,
+    pub(crate) out_gpu: u64,
+    pub(crate) out_size: u64,
+    /// An indirect execution's draw arguments; their instance count (byte 4)
+    /// is the counter its groups take their slots from.
+    pub(crate) meta: ID3D12Resource,
+    pub(crate) meta_gpu: u64,
+    /// Draw arguments `{3 * p, 0, 0, 0}` for `p` primitives a group, at
+    /// `16 * (p - 1)`, `p` up to 256: copied over `meta` before each use.
+    pub(crate) templates: ID3D12Resource,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for MeshEmuBuffers {}
+// SAFETY: as above.
+unsafe impl Sync for MeshEmuBuffers {}
+
+impl Host {
+    /// The buffers of emulated mesh draws, made at the first. The output is
+    /// `VICTORY_MESH_SLOT_MB` (8 to 1024, 64 by default) MiB: it bounds the
+    /// groups of one indirect execution (a direct dispatch is cut to fit).
+    pub(crate) fn mesh_emu_buffers(&self) -> Option<&'static MeshEmuBuffers> {
+        static BUFFERS: OnceLock<Option<MeshEmuBuffers>> = OnceLock::new();
+        BUFFERS
+            .get_or_init(|| {
+                let mb = std::env::var("VICTORY_MESH_SLOT_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map_or(64, |mb| mb.clamp(8, 1024));
+                let out_size = mb << 20;
+                let out = self.uav_buffer(out_size)?;
+                let meta = self.uav_buffer(256)?;
+                let (templates, mapped) = self.upload_buffer(16 * 256)?;
+                for p in 1..=256u32 {
+                    let words = [3 * p, 0, 0, 0];
+                    // SAFETY: the mapping covers 16 * 256 bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            words.as_ptr().cast::<u8>(),
+                            mapped.add(16 * (p as usize - 1)),
+                            16,
+                        );
+                    }
+                }
+                // SAFETY: live buffers.
+                let (out_gpu, meta_gpu) =
+                    unsafe { (out.GetGPUVirtualAddress(), meta.GetGPUVirtualAddress()) };
+                crate::host::name(&out, || "emulated mesh output".into());
+                crate::host::name(&meta, || "emulated mesh arguments".into());
+                tracing::info!(mb, "emulated mesh output buffer (VICTORY_MESH_SLOT_MB)");
+                Some(MeshEmuBuffers {
+                    out,
+                    out_gpu,
+                    out_size,
+                    meta,
+                    meta_gpu,
+                    templates,
+                })
+            })
+            .as_ref()
+    }
+}
+
+/// Whether `device` runs mesh shaders at shader model 6.6 (translated mesh
+/// shaders need both).
+fn mesh_support(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    // SAFETY: each query writes its own structure of the given size.
+    let ok = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+            .is_ok()
+            && device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL,
+                    (&raw mut model).cast(),
+                    size_of_val(&model) as u32,
+                )
+                .is_ok()
+    };
+    ok && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+        && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            // SAFETY: each query writes its own structure of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS7,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-                    && self
-                        .device
-                        .CheckFeatureSupport(
-                            D3D12_FEATURE_SHADER_MODEL,
-                            (&raw mut model).cast(),
-                            size_of_val(&model) as u32,
-                        )
-                        .is_ok()
-            };
-            let mesh = ok
-                && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+            let mesh = mesh_support(&self.device);
             tracing::info!(mesh, "host mesh shader support");
             mesh
         })

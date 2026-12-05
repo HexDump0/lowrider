@@ -14,6 +14,12 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Where an emulated mesh program's own bindings are (hosts without mesh
+/// shaders, `lower::emulate_mesh`): its control constants `b0` and its
+/// output and counter buffers `u0`, `u1`, and the pass-through vertex
+/// shader's view of the output `t0`. (Space 2 is the vertex buffer table's,
+/// `crate::native::VERTEX_TABLE_SPACE`.)
+pub const MESH_EMU_SPACE: u32 = 3;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -417,6 +423,12 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// An emulated mesh program's control constants (`b0` in [`MESH_EMU_SPACE`]).
+    pub mesh_emu_cbv: Option<V>,
+    /// An emulated mesh program's output and counter buffers (`u<n>` in [`MESH_EMU_SPACE`]).
+    pub mesh_emu_uavs: Vec<(u32, V)>,
+    /// A pass-through vertex shader's view of the output (`t0` in [`MESH_EMU_SPACE`]).
+    pub mesh_emu_srv: Option<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -476,6 +488,9 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            mesh_emu_cbv: None,
+            mesh_emu_uavs: Vec::new(),
+            mesh_emu_srv: None,
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -653,6 +668,57 @@ impl Shader {
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
+        h
+    }
+
+    /// A binding in [`MESH_EMU_SPACE`], made in the entry block: `class` 0
+    /// SRV, 1 UAV, 2 CBV; `kind` and `size` as for [`Self::annotate`].
+    fn mesh_emu_handle(&mut self, register: u32, class: u8, kind: u32, size: u32) -> V {
+        let r = self.m.i32(register);
+        let bind = [r, r, self.m.i32(MESH_EMU_SPACE), self.m.i8(class)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        self.annotate(block, h, kind, size)
+    }
+
+    /// The emulated mesh program's control constants (`b0`, four dwords).
+    pub(crate) fn mesh_emu_cbv_handle(&mut self) -> V {
+        if let Some(h) = self.mesh_emu_cbv {
+            return h;
+        }
+        let h = self.mesh_emu_handle(0, 2, 13, 16);
+        self.mesh_emu_cbv = Some(h);
+        h
+    }
+
+    /// The emulated mesh program's raw buffer `u<register>` (0: output, 1: counters).
+    pub(crate) fn mesh_emu_uav_handle(&mut self, register: u32) -> V {
+        if let Some(&(_, h)) = self.mesh_emu_uavs.iter().find(|r| r.0 == register) {
+            return h;
+        }
+        let h = self.mesh_emu_handle(register, 1, 11 | 0x1000, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.mesh_emu_uavs.push((register, h));
+        h
+    }
+
+    /// The pass-through vertex shader's view of the output (`t0`, a raw buffer).
+    pub(crate) fn mesh_emu_srv_handle(&mut self) -> V {
+        if let Some(h) = self.mesh_emu_srv {
+            return h;
+        }
+        let h = self.mesh_emu_handle(0, 0, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.mesh_emu_srv = Some(h);
         h
     }
 
@@ -846,6 +912,9 @@ impl Shader {
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
+            || self.mesh_emu_cbv.is_some()
+            || self.mesh_emu_srv.is_some()
+            || !self.mesh_emu_uavs.is_empty()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -896,11 +965,34 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
+            if self.mesh_emu_cbv.is_some() {
+                let arr = self.m.array(4, self.t.i32);
+                let ty = self.m.named_struct("MeshEmuControl", vec![arr]);
+                let p = self.m.ptr(ty);
+                let u = self.m.undef(p);
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, MESH_EMU_SPACE)),
+                    Some(i32c(&mut self, 0)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, 16)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: MESH_EMU_SPACE,
+                    register: 0,
+                    dxil_kind: 13,
+                });
+            }
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
+            if !self.root_srvs.is_empty() || self.mesh_emu_srv.is_some() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
@@ -927,10 +1019,30 @@ impl Shader {
                         dxil_kind: 11,
                     });
                 }
+                if self.mesh_emu_srv.is_some() {
+                    let ops = vec![
+                        Some(i32c(&mut self, list.len() as u32)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, MESH_EMU_SPACE)),
+                        Some(i32c(&mut self, 0)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, 0)),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 4,
+                        space: MESH_EMU_SPACE,
+                        register: 0,
+                        dxil_kind: 11,
+                    });
+                }
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() {
+            if !self.root_uavs.is_empty() || !self.mesh_emu_uavs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -961,6 +1073,28 @@ impl Shader {
                         kind: 7,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
+                        dxil_kind: 11,
+                    });
+                }
+                for (register, _) in self.mesh_emu_uavs.clone() {
+                    let ops = vec![
+                        Some(i32c(&mut self, list.len() as u32)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, MESH_EMU_SPACE)),
+                        Some(i32c(&mut self, register)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(no),
+                        Some(no),
+                        Some(no),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 7,
+                        space: MESH_EMU_SPACE,
+                        register,
                         dxil_kind: 11,
                     });
                 }
