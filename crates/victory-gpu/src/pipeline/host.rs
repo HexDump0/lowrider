@@ -724,6 +724,10 @@ fn mesh_emu_view(
     }
 }
 
+/// The part name of an emulated mesh pipeline's compute half in the native
+/// pipeline cache (`prepared::part`).
+pub(super) const EMULATED_MESH_COMPUTE: &str = "emulated mesh compute";
+
 /// The pipeline of a mesh program emulated in compute (a host without mesh
 /// shaders): the program as a compute pipeline, and a graphics pipeline of
 /// its pass-through vertex shader and the title's pixel shader with the
@@ -788,19 +792,22 @@ fn emulated_mesh(
         ..Default::default()
     };
     let cs_name = super::library::name("emulated mesh compute", &cs_blob, &[&code_bytes(&cs_code)], "");
-    let cs_pso = match super::library::pipeline(
-        &cs_name,
-        // SAFETY: the description points at live data.
-        |library, name| unsafe { library.LoadComputePipeline(name, &cs_desc) },
-        // SAFETY: as above.
-        |cache| unsafe {
-            let local = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                CachedPSO: cache,
-                ..std::ptr::read(&cs_desc)
-            };
-            host.device.CreateComputePipelineState(&local)
-        },
-    ) {
+    // Its own file beside the draw half's (see `prepared::part`).
+    let cs_pso = match super::prepared::part(EMULATED_MESH_COMPUTE, || {
+        super::library::pipeline(
+            &cs_name,
+            // SAFETY: the description points at live data.
+            |library, name| unsafe { library.LoadComputePipeline(name, &cs_desc) },
+            // SAFETY: as above.
+            |cache| unsafe {
+                let local = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    CachedPSO: cache,
+                    ..std::ptr::read(&cs_desc)
+                };
+                host.device.CreateComputePipelineState(&local)
+            },
+        )
+    }) {
         Ok(pso) => pso,
         Err(e) => {
             tracing::warn!(error = %e, ?shaders, "host pipeline refused (emulated mesh compute)");

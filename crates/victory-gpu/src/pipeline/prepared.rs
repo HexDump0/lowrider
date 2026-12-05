@@ -32,6 +32,30 @@ pub(super) fn active() -> bool {
     KEY.with_borrow(Option::is_some)
 }
 
+/// The key of a host pipeline's second native pipeline, `part` (such as the
+/// compute half of an emulated mesh pipeline), beside its own `key`.
+pub(super) fn part_key(key: &str, part: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(key.as_bytes());
+    h.update(&[0]);
+    h.update(part.as_bytes());
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+/// Calls `f` with the file of a second native pipeline of the host pipeline
+/// being made: one file holds one pipeline, and two under one key took each
+/// other's place, the one asked for second rejecting the other's blob at
+/// every use (an emulated mesh pipeline's halves rebuilt at each run, their
+/// draws dropped meanwhile). The host pipeline's own file is written by its
+/// last native pipeline, so a file under its key still means all are there
+/// (see `known::artifacts`).
+pub(super) fn part<T>(part: &str, f: impl FnOnce() -> T) -> T {
+    let Some(key) = KEY.with_borrow(Clone::clone) else {
+        return f();
+    };
+    with(&part_key(&key, part), f)
+}
+
 fn root(dir: &Path) -> PathBuf {
     dir.join(NATIVE.get_or_init(|| {
         let name = |key| format!("native-{}-{key}", super::known::SHADOW_REVISION);
@@ -362,7 +386,18 @@ pub(super) fn warm() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::default_jobs;
+    use super::{default_jobs, part_key};
+
+    #[test]
+    fn a_part_has_a_file_of_its_own() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let part = part_key(key, "emulated mesh compute");
+        assert_eq!(part.len(), 32);
+        assert!(part.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(part, key);
+        assert_eq!(part, part_key(key, "emulated mesh compute"));
+        assert_ne!(part, part_key(key, "another part"));
+    }
 
     #[test]
     fn reported_24_core_host_leaves_room_for_two_threads_per_worker() {

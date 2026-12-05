@@ -402,8 +402,42 @@ pub fn warm_catalog(dir: &Path) -> (Vec<String>, HashSet<usize>) {
     (keys, revised)
 }
 
+/// The keys of the pipelines whose native pipelines are all on disk. With
+/// mesh programs emulated (decided when the host opened, as `fingerprint`
+/// does), a mesh pipeline is two: its file and its compute half's
+/// (`prepared::part`). Caches written before the halves had files of their
+/// own hold one of the two under the key, so such a pipeline is made again.
 pub fn artifacts(dir: &Path) -> HashSet<String> {
-    super::prepared::inventory(dir)
+    let mut found = super::prepared::inventory(dir);
+    if crate::host::host().is_none() || !victory_shader::emit::emulate_mesh() {
+        return found;
+    }
+    let mesh = STAGES.iter().position(|&s| s == "mesh").unwrap_or(7) as u8;
+    let mut halves = Vec::new();
+    walk_pipelines(dir, |_, entry| {
+        let Some(key) = entry.get(..16) else { return };
+        let key: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        if !found.contains(&key) {
+            return;
+        }
+        let Some((&count, tail)) = entry.get(16..).and_then(|t| t.split_first()) else {
+            return;
+        };
+        if tail
+            .chunks_exact(33)
+            .take(usize::from(count))
+            .any(|shader| shader[0] == mesh)
+        {
+            halves.push(key);
+        }
+    });
+    for key in halves {
+        let part = super::prepared::part_key(&key, super::host::EMULATED_MESH_COMPUTE);
+        if !found.contains(&part) {
+            found.remove(&key);
+        }
+    }
+    found
 }
 
 pub fn seed_compute(bytes: &[u8]) -> Option<String> {
