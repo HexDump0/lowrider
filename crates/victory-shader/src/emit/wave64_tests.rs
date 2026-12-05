@@ -361,6 +361,77 @@ fn two_console_wave32_waves_share_a_host_wave_of_64_without_mixing() {
     assert_eq!(out, want);
 }
 
+/// The console compiler's wave32 inclusive scan of `v0` into `v1` (`op`: a VOP2 opcode
+/// with identity 0) in a whole-wave section, and lane 31's (the wave's total) into `s6`.
+fn wave32_scan(op: u32) -> Vec<u32> {
+    let dpp = |shr: u32| [op << 25 | 1 << 17 | 1 << 9 | 0xFA, 0xFF05_1001 | shr << 8];
+    let mut w = vec![
+        0xBE84_3DC1, // s_or_saveexec_b32 s4, -1
+        0xD501_0001,
+        0x0012_0080, // v_cndmask_b32_e64 v1, 0, v0, s4
+    ];
+    for shr in [1, 2, 4, 8] {
+        w.extend(dpp(shr)); // v_op v1, v1, v1 row_shr:shr
+    }
+    w.extend([
+        0x927E_9090, // s_bfm_b32 exec_lo, 16, 16
+        0xD778_0802,
+        0x0305_8301, // v_permlanex16_b32 v2, v1, -1, -1 op_sel:[1,0]
+        op << 25 | 1 << 17 | 2 << 9 | 0x101, // v_op v1, v1, v2
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0xD760_0006,
+        0x0001_3F01, // v_readlane_b32 s6, v1, 31
+        0xBEFE_0304, // s_mov_b32 exec_lo, s4
+    ]);
+    w
+}
+
+/// Wave sums, prefix sums and maximums of a wave32 program on a host of 64-lane waves only:
+/// each console wave's own (48 threads: a whole console wave in host lanes 0..31 and one of
+/// 16 in 32..47), as each half runs the operation over the host wave with the other half's
+/// lanes giving the identity.
+#[test]
+fn wave32_reductions_in_a_host_wave_of_64_are_each_console_waves_own() {
+    let threads = 48u32;
+    let store = [
+        0x8F06_9006, // s_lshl_b32 s6, s6, 16
+        0x3804_0206, // v_or_b32 v2, s6, v1
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xE070_1000,
+        0x8002_0203, // buffer_store_dword v2, v3, s[8:11], 0 offen
+    ];
+    // v_add_nc_u32: v1 the inclusive prefix sum of the thread indices, s6 their total
+    let mut sum = wave32_scan(0x25);
+    sum.extend(store);
+    // v_max_u32: only the total (a prefix maximum is no wave operation)
+    let mut max = wave32_scan(0x14);
+    max.extend([0x7E02_0280]); // v_mov_b32 v1, 0
+    max.extend(store);
+    let wave_of = |t: u32| t & !31..(t | 31).min(threads - 1) + 1;
+    for (name, words, want) in [
+        (
+            "sum",
+            sum,
+            (0..threads)
+                .map(|t| wave_of(t).sum::<u32>() << 16 | (t & !31..=t).sum::<u32>())
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "max",
+            max,
+            (0..threads).map(|t| (wave_of(t).end - 1) << 16).collect(),
+        ),
+    ] {
+        let native = native_of(&words, false, threads);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let shader = on_64_lanes(&native, &p);
+        let Some(out) = dispatched_words(&shader, &[], threads) else {
+            return;
+        };
+        assert_eq!(out, want, "{name}");
+    }
+}
+
 /// `native` for a host of 64-lane waves.
 fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     let st = structure::structure(p).expect("structure");
