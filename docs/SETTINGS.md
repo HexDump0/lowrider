@@ -74,6 +74,8 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_RAM_GUARD_STALL` | `40` | 0, 20, 30, 40, 50 | With the guard on: RAM-pressure `full` percentage over 10 s that stops the run; 0 turns this off |
 | `KEEP_FREE` | `8192` | 2048, 4096, 8192, 12288 | MiB of RAM left to the system. 2048 by default on hosts with 18 GiB or less |
 | `VICTORY_TILE_HEAP_MB` | unset | 3977, 4500, 5000, 5500 | Series X streaming heap in MiB (the title's own is 6236). 3977 is Series S's size: much less pinned RAM, for PCs with 16 GB. Series X may stream more and count on the larger heap, so it can show late or blurry textures or other issues. See [16 GB of RAM](../README.md#16-gb-of-ram) |
+| `VICTORY_STREAM_BUDGET_MB` | unset | 2000, 2500, 3000, 3500 | The title's budget for streamed textures and geometry in MiB, in place of the one it sets for the console (3977 on Series S, 6236 on Series X). Lower only; its ten category budgets follow in the same ratio and the title drops texture levels to fit. For 8 GB cards: less of the card taken by streamed textures, blurrier ones. The heap keeps its size (see `VICTORY_TILE_HEAP_MB`). Ported from larp (GPL-3.0-or-later); game_scarlett_master.exe 1.0.2.1 only |
+| `VICTORY_TITLE_VRAM_MB` | unset | 2048, 3072 | The card's room for title memory in MiB. By default what the processor reaches of the card minus 12 GiB, at least 1 GiB (1 GiB on an 8 GB card); this keeps at least 4 GiB for the host |
 
 `VICTORY_CARD_PULL`:
 

@@ -343,7 +343,7 @@ fn copy_128_stub(at: usize, to: usize, marks: usize, len: usize) -> Option<Vec<u
 ///
 /// # Safety
 /// `at..at + len` is the title's code, which nothing runs yet.
-unsafe fn write_code(at: usize, bytes: &[u8], len: usize) -> bool {
+pub(crate) unsafe fn write_code(at: usize, bytes: &[u8], len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
