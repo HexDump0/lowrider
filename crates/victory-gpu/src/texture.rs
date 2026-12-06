@@ -2511,7 +2511,7 @@ fn staging(
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
-            if crate::residency::upload_refused() {
+            if crate::pool::take_staging_capped() || crate::residency::upload_refused() {
                 crate::residency::note_staging_deferred();
                 return None;
             }

@@ -8276,7 +8276,7 @@ impl Meter {
                     "command memory kept, since the start: {lists_made} host lists and {preludes_made} preludes made, {} lists alive, \
                          {idle_lists} idle; allocators taken anew: {} of lists, {} of preludes; {} idle lists let \
                          go; shared preludes {pool_alive} alive, {pool_made} made, {pool_gone} let go; spare \
-                         scratch {} MB kept, {} MB freed; staging {} MB in blocks, {} MB held",
+                         scratch {} MB kept, {} MB freed; staging {} MB in blocks, {} MB held, {} put off at the cap",
                     ALIVE[0].load(Ordering::Relaxed),
                     ALLOCATOR_TRIMS[0].load(Ordering::Relaxed),
                     ALLOCATOR_TRIMS[1].load(Ordering::Relaxed),
@@ -8284,7 +8284,8 @@ impl Meter {
                     ALIVE[4].load(Ordering::Relaxed) >> 20,
                     SPARE_TRIMMED.load(Ordering::Relaxed) >> 20,
                     crate::pool::memory()[1],
-                    crate::pool::staged() >> 20
+                    crate::pool::staged() >> 20,
+                    crate::pool::CAPPED_COUNT.load(Ordering::Relaxed)
                 );
             }
             tracing::info!(

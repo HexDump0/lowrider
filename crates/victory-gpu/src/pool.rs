@@ -54,7 +54,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let_go(block);
     }
     let dropped_stg = if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = limit;
+        // Capped (`VICTORY_STAGING_MB`): no more empty blocks kept than
+        // the pool's own few, whatever the card's room.
+        let staging_limit = if staging_limits().0.is_some() {
+            limit.min(STAGING_KEPT)
+        } else {
+            limit
+        };
         pool.reclaim(tick, staging_limit, true)
     } else {
         Vec::new()
@@ -240,6 +246,9 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// Milliseconds a piece given back rests ([`REST`]; staging:
+    /// [`staging_limits`]).
+    rest: u64,
 }
 
 impl<B: Clone> Pool<B> {
@@ -251,6 +260,7 @@ impl<B: Clone> Pool<B> {
             spare: 0,
             most,
             retry_growth_at: 0,
+            rest: REST,
         }
     }
 
@@ -419,7 +429,7 @@ impl<B: Clone> Pool<B> {
             block.out = block.out.saturating_sub(piece.len);
         }
         self.resting_bytes += piece.len;
-        self.resting.push_back((now + REST, piece));
+        self.resting.push_back((now + self.rest, piece));
     }
 
     /// Makes the pieces that rested long enough free, and returns empty
@@ -576,6 +586,55 @@ pub(crate) fn drains() -> [u64; 5] {
 
 static STAGED: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    static CAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Staging asked for while the pool was at its cap, since the start.
+pub(crate) static CAPPED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the last [`staging`] on this thread found the pool at its cap
+/// (`VICTORY_STAGING_MB`) with no room: the upload waits for a later turn
+/// instead of a buffer of its own.
+pub(crate) fn take_staging_capped() -> bool {
+    CAPPED.replace(false)
+}
+
+/// The staging pool's cap in blocks (`VICTORY_STAGING_MB`, unset: none) and
+/// how long a piece given back rests (`VICTORY_STAGING_REST_MS`, 1000 to
+/// 5000, [`REST`] by default).
+///
+/// Why: staging is the PC's memory that the card's driver maps (GTT), and
+/// a burst of texture uploads (a scene change, a movie starting) made it
+/// grow by 64 MiB blocks without a bound: run 3 (RX 580, GTT limit
+/// 11264 MiB) went from 384 to 1,024 MiB of blocks, 866 MiB of them held,
+/// in the five seconds before the memory guard stopped it at 9,625 MiB.
+/// With a cap the uploads past it wait for a later turn of the texture
+/// queue, as after a refused allocation. A piece comes back only when the
+/// last list that recorded its copy is reset, after the card ran it; the rest
+/// on top is a margin, which a shorter one trades for throughput at the cap.
+pub(crate) fn staging_limits() -> (Option<usize>, u64) {
+    static LIMITS: std::sync::OnceLock<(Option<usize>, u64)> = std::sync::OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let read = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        let cap = read("VICTORY_STAGING_MB")
+            .filter(|&mb| mb > 0)
+            .map(|mb| (mb.max(BLOCK >> 20) / (BLOCK >> 20)) as usize);
+        let rest = read("VICTORY_STAGING_REST_MS").map_or(REST, |ms| ms.clamp(1000, REST));
+        if cap.is_some() || rest != REST {
+            tracing::info!(
+                blocks = cap,
+                rest_ms = rest,
+                "texture staging capped (VICTORY_STAGING_MB, VICTORY_STAGING_REST_MS)"
+            );
+        }
+        (cap, rest)
+    })
+}
+
 pub(crate) fn staged() -> u64 {
     STAGED.load(Ordering::Relaxed)
 }
@@ -607,11 +666,23 @@ pub(crate) fn staging(
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     let mut dropped = Vec::new();
-    let taken = lock(&STAGING).take_piece(bytes, 512, now(), Ripe::ALL, true, &mut dropped, || {
+    let (cap, rest) = staging_limits();
+    let mut pool = lock(&STAGING);
+    pool.rest = rest;
+    let full = cap.is_some_and(|cap| pool.blocks() >= cap);
+    let taken = pool.take_piece(bytes, 512, now(), Ripe::ALL, true, &mut dropped, || {
+        if full {
+            return None;
+        }
         let (buffer, data) = host.texture_staging(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     });
+    drop(pool);
+    if taken.is_none() && full && bytes <= BLOCK / 2 {
+        CAPPED.set(true);
+        CAPPED_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
     for old in dropped {
         crate::host::retire(old);
     }
