@@ -45,6 +45,8 @@ pub mod resolve;
 #[cfg(windows)]
 mod stacks;
 #[cfg(windows)]
+pub mod game_step;
+#[cfg(windows)]
 pub mod stream_budget;
 #[cfg(windows)]
 mod threads;

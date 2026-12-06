@@ -428,6 +428,10 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::stream_budget::apply_asked(image.base(), size) };
+        // The title's longest simulation step (VICTORY_GAME_STEP_MS, off
+        // without it): real speed below 15 frames a second.
+        // SAFETY: as above.
+        unsafe { victory_loader::game_step::apply_asked(image.base(), size) };
     }
     // The title's LOD and culling settings (VICTORY_LOD_SCALE,
     // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
