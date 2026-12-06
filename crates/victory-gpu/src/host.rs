@@ -1323,6 +1323,9 @@ pub(crate) struct HostList {
     /// The emulated mesh argument slots the list has taken
     /// ([`HostList::mesh_slot`]): primitives a group, next slot, end.
     mesh_slots: Mutex<Vec<(u32, u32, u32)>>,
+    /// Direct emulated mesh draws since the list last waited for the
+    /// vertex shading that read the output ([`mesh_ring`]).
+    mesh_ring: std::sync::atomic::AtomicU32,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -4043,6 +4046,29 @@ pub(crate) fn mesh_precise() -> bool {
     })
 }
 
+/// How many regions of the output consecutive direct emulated mesh draws
+/// take turns at (`VICTORY_MESH_RING`, 1 to 8, 4 by default; with
+/// [`mesh_precise`]).
+///
+/// Why: each draw's compute half writes the output its vertex shader then
+/// reads, so with one region each compute half waited for all vertex
+/// shading before it (a VS partial flush): ~2,500 emulated draws a frame on
+/// an RX 580, the card at 96 % busy but ~44 W of the ~95 W it draws fully
+/// loaded, waiting rather than working. With regions the next compute half
+/// writes elsewhere and runs while the previous draw shades; only coming
+/// back to the first region waits.
+pub(crate) fn mesh_ring() -> u32 {
+    static RING: OnceLock<u32> = OnceLock::new();
+    *RING.get_or_init(|| {
+        let ring = std::env::var("VICTORY_MESH_RING")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(4, |n| n.clamp(1, 8));
+        tracing::info!(ring, "emulated mesh output regions (VICTORY_MESH_RING)");
+        ring
+    })
+}
+
 /// Whether emulated mesh programs without outputs per primitive are drawn
 /// indexed (`VICTORY_MESH_INDEXED`, on by default; needs
 /// [`mesh_precise`]): the compute half writes three indices a primitive,
@@ -4281,6 +4307,7 @@ impl Host {
                 twins: Mutex::default(),
                 plane_late: Mutex::default(),
                 mesh_slots: Mutex::default(),
+                mesh_ring: std::sync::atomic::AtomicU32::new(0),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -5473,6 +5500,7 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.mesh_ring_restart();
         self.plane_late
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6310,6 +6338,18 @@ impl HostList {
             None => slots.push((primitives, first + 1, first + MESH_CHUNK)),
         }
         (first, Some(first))
+    }
+
+    /// The turn of the next direct emulated mesh draw at the output's
+    /// regions ([`mesh_ring`]): 0 waits for the vertex shading before.
+    pub(crate) fn mesh_ring_turn(&self) -> u32 {
+        self.mesh_ring.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The next direct emulated mesh draw waits again (after a draw that read
+    /// all of the output, and at the list's start).
+    pub(crate) fn mesh_ring_restart(&self) {
+        self.mesh_ring.store(0, Ordering::Relaxed);
     }
 
     pub(crate) fn write_page_target(&self) -> u64 {
