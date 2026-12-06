@@ -6202,6 +6202,8 @@ impl State {
         }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if max == 1 && count.is_none() {
+            #[cfg(feature = "diagnostics")]
+            let _sample = crate::host::rtstamps::sample(|| &list.list, "port: refresh+batch clamp");
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -6279,6 +6281,8 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
+                #[cfg(feature = "diagnostics")]
+                let _sample = crate::host::rtstamps::sample(|| &list.list, "port: clamp");
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(
                         list,
@@ -6315,6 +6319,8 @@ impl State {
         if kind == MESH
             && let Some(emu) = p.mesh_emu.as_deref()
         {
+            #[cfg(feature = "diagnostics")]
+            let _sample = crate::host::rtstamps::sample(|| &list.list, "game: mesh indirect");
             let ran = self.indirect_emulated_mesh(
                 list,
                 p,
