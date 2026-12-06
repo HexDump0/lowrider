@@ -638,46 +638,112 @@ pub(crate) fn making() -> u64 {
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
-/// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn parse_skip_hashes(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|hash| !hash.is_empty())
-        .filter_map(|hash| {
-            if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                Some(hash.to_ascii_lowercase())
-            } else {
-                tracing::warn!(
-                    hash,
-                    "VICTORY_SKIP_PIPELINES expects 16-digit shader hashes"
-                );
-                None
-            }
-        })
-        .collect()
+/// The 16-digit shader hashes in `value` (the lines that begin with `#`
+/// left out), separated by anything else, and one frame in how many each
+/// runs in: none (0), or what the last line `%<2..15>` above it says (`%0`:
+/// none again). Of a hash named twice the less it runs counts.
+///
+/// After the RX 580 fork of VIctory (bymsec/victory-rx580, GPL-3.0-or-later),
+/// whose skip lists (`rx580/skip/*.txt`) name groups of the title's passes.
+#[cfg(windows)]
+fn parse_skip_hashes(value: &str) -> HashMap<String, u32> {
+    let mut all = HashMap::new();
+    let mut every = 0;
+    for line in value.lines().map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(n) = line.strip_prefix('%') {
+            every = n.trim().parse().ok().filter(|n| (2..=15).contains(n)).unwrap_or(0);
+            continue;
+        }
+        let words = line.split(|c: char| !c.is_ascii_alphanumeric());
+        for hash in words.filter(|w| w.len() == 16 && w.bytes().all(|b| b.is_ascii_hexdigit())) {
+            let e = all.entry(hash.to_ascii_lowercase()).or_insert(every);
+            *e = if *e == 0 || every == 0 { 0 } else { every.max(*e) };
+        }
+    }
+    all
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+/// The shaders whose draws and dispatches are left out, and one frame in how
+/// many each runs in (0: never). `VICTORY_SKIP_PIPELINES=<hash,hash>`, and
+/// with `VICTORY_SKIP_FILE=<path>` the hashes in that file, read again twice
+/// a second while the title runs (a group can be switched off in play).
+#[cfg(windows)]
+static SKIPS: std::sync::RwLock<Option<HashMap<String, u32>>> = std::sync::RwLock::new(None);
+#[cfg(windows)]
+static SKIPS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn skips_on() -> bool {
+    static BEGUN: std::sync::Once = std::sync::Once::new();
+    BEGUN.call_once(|| {
+        let fixed = parse_skip_hashes(&std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default());
+        let file = std::env::var_os("VICTORY_SKIP_FILE").filter(|v| !v.is_empty());
+        if fixed.is_empty() && file.is_none() {
+            return;
+        }
+        let set = move |text: &str| {
+            let mut all = fixed.clone();
+            all.extend(parse_skip_hashes(text));
+            tracing::info!(
+                shaders = all.len(),
+                "draws and dispatches left out (VICTORY_SKIP_PIPELINES, VICTORY_SKIP_FILE)"
+            );
+            let any = !all.is_empty();
+            *SKIPS.write().unwrap_or_else(|e| e.into_inner()) = Some(all);
+            SKIPS_ON.store(any, std::sync::atomic::Ordering::Release);
+        };
+        let Some(file) = file else {
+            set("");
+            return;
+        };
+        let mut last = std::fs::read_to_string(&file).unwrap_or_default();
+        set(&last);
+        let watched = std::thread::Builder::new()
+            .name("victory-skips".to_owned())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let Ok(text) = std::fs::read_to_string(&file) else {
+                        continue;
+                    };
+                    if text != last {
+                        set(&text);
+                        last = text;
+                    }
+                }
+            });
+        if let Err(e) = watched {
+            tracing::warn!(error = %e, "the file of VICTORY_SKIP_FILE is not looked at again");
+        }
     });
-    if hashes.is_empty() {
-        return None;
-    }
+    SKIPS_ON.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The shader of `p` that is left out, and one frame in how many it runs in
+/// (0: none).
+#[cfg(windows)]
+fn skipped_shader(p: &Pipeline) -> Option<(String, u32)> {
+    let skips = SKIPS.read().unwrap_or_else(|e| e.into_inner());
+    let skips = skips.as_ref()?;
     p.shaders
         .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+        .find_map(|shader| Some((shader.hash.clone(), *skips.get(&shader.hash)?)))
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Whether what `this` draws or dispatches is left out this frame ([`SKIPS`]).
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    if !skips_on() || this.is_null() {
+        return false;
+    }
+    match skipped_shader(pipeline(this)) {
+        None => false,
+        Some((_, 0)) => true,
+        Some((_, n)) => !crate::frame::current().is_multiple_of(u64::from(n)),
+    }
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -689,7 +755,7 @@ pub(crate) fn note_drop(this: This) {
     } else {
         let p = pipeline(this);
         skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
+            .map(|(hash, _)| format!("skipped shader {hash}"))
             .or_else(|| make::missing(&p.host))
     };
     if let Some(why) = why {
