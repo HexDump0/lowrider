@@ -383,19 +383,39 @@ pub struct HostShader {
 /// group id), the output buffer `u0` and the counters `u1`. Group slot `g` is
 /// `group_stride_bytes` at `g * group_stride_bytes`. The vertex shader reads
 /// the output as `t0`: draw `3 * max_primitives` vertices an instance, one
-/// instance a group slot.
+/// instance a group slot. The constants' fourth word is where in the output
+/// the index region begins ([`MeshEmulation::index_base`]): the compute half
+/// writes each primitive's three indices there, `3 * max_primitives` a group
+/// slot, and (taking slots from the counter) adds as many to an index count
+/// at byte 16 of `u1`, the arguments of one indexed draw
+/// (`vs_indexed_dxil`, when no output is per primitive).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshEmulation {
     pub vs_dxil: Vec<u8>,
+    /// The vertex shader of the indexed draw: one invocation a vertex, not
+    /// three a primitive (Tellusim's mesh shader emulation). `None` with
+    /// outputs per primitive.
+    pub vs_indexed_dxil: Option<Vec<u8>>,
     pub max_vertices: u32,
     pub max_primitives: u32,
     pub group_stride_bytes: u32,
 }
 
 impl MeshEmulation {
-    /// The group slots a buffer of `bytes` holds.
+    /// Bytes of a group slot with its indices.
+    fn slot_bytes(&self) -> u64 {
+        u64::from(self.group_stride_bytes.max(1)) + 12 * u64::from(self.max_primitives)
+    }
+
+    /// The group slots a buffer of `bytes` holds, each with its indices.
     pub fn capacity(&self, bytes: u64) -> u32 {
-        u32::try_from(bytes / u64::from(self.group_stride_bytes.max(1))).unwrap_or(u32::MAX)
+        u32::try_from(bytes / self.slot_bytes()).unwrap_or(u32::MAX)
+    }
+
+    /// Where the index region begins in a buffer of `bytes`: after the
+    /// group slots ([`Self::capacity`]).
+    pub fn index_base(&self, bytes: u64) -> u64 {
+        u64::from(self.capacity(bytes)) * u64::from(self.group_stride_bytes)
     }
 }
 
@@ -2889,13 +2909,18 @@ mod tests {
                 .unwrap_or_else(|| panic!("{prim:#x}: no draw half"));
             assert_eq!((emu.max_vertices, emu.max_primitives), (32, 32));
             assert_eq!(emu.group_stride_bytes, 4 * 32 + 16 * 32);
-            assert_eq!(emu.capacity(u64::from(emu.group_stride_bytes) * 3 + 5), 3);
+            assert_eq!(emu.capacity((u64::from(emu.group_stride_bytes) + 12 * 32) * 3 + 5), 3);
+            assert!(emu.vs_indexed_dxil.is_some());
             #[cfg(windows)]
             if let Some(v) = validator.as_mut() {
                 v.validate(&mut ms.dxil.clone())
                     .unwrap_or_else(|e| panic!("{prim:#x}, compute half: {e}"));
                 v.validate(&mut emu.vs_dxil.clone())
                     .unwrap_or_else(|e| panic!("{prim:#x}, vertex shader: {e}"));
+                if let Some(vs) = &emu.vs_indexed_dxil {
+                    v.validate(&mut vs.clone())
+                        .unwrap_or_else(|e| panic!("{prim:#x}, indexed vertex shader: {e}"));
+                }
             }
         }
         let native = triangle_mesh(TRIANGLE).unwrap();
@@ -2975,7 +3000,11 @@ mod tests {
                 let pso = host
                     .pipeline_with(&root, &emu.vs_dxil, &ps)
                     .unwrap_or_else(|e| panic!("{label}: draw half: {e}"));
-                for counted in [false, true] {
+                let indexed_pso = host
+                    .pipeline_with(&root, emu.vs_indexed_dxil.as_ref().expect("indexed"), &ps)
+                    .unwrap_or_else(|e| panic!("{label}: indexed draw half: {e}"));
+                for (counted, indexed) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let pso = if indexed { &indexed_pso } else { &pso };
                     let texels = host
                         .draw_emulated_mesh(
                             &root,
@@ -2996,6 +3025,7 @@ mod tests {
                                 vs_param: 0,
                                 groups: 3,
                                 counted,
+                                indexed,
                                 emulation: &emu,
                             },
                         )
@@ -3007,7 +3037,7 @@ mod tests {
                     }
                     assert!(
                         texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
-                        "{label}, {prim:#x}, counted {counted}: {lit} of 256 texels lit"
+                        "{label}, {prim:#x}, counted {counted}, indexed {indexed}: {lit} of 256 texels lit"
                     );
                 }
             }

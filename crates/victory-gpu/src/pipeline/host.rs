@@ -691,12 +691,31 @@ pub(crate) struct EmulatedMesh {
     pub(crate) vs_param: u32,
     pub(crate) max_primitives: u32,
     pub(crate) group_stride_bytes: u32,
+    /// The draw half is the indexed one
+    /// ([`crate::host::mesh_indexed`], `MeshEmulation::vs_indexed_dxil`).
+    pub(crate) indexed: bool,
 }
 
 impl EmulatedMesh {
-    /// The group slots a buffer of `bytes` holds.
+    /// Bytes of a group slot with its indices (`MeshEmulation`).
+    fn slot_bytes(&self) -> u64 {
+        u64::from(self.group_stride_bytes.max(1)) + 12 * u64::from(self.max_primitives)
+    }
+
+    /// The group slots a buffer of `bytes` holds, each with its indices.
     pub(crate) fn capacity(&self, bytes: u64) -> u32 {
-        u32::try_from(bytes / u64::from(self.group_stride_bytes.max(1))).unwrap_or(u32::MAX)
+        u32::try_from(bytes / self.slot_bytes()).unwrap_or(u32::MAX)
+    }
+
+    /// Where the index region begins in a buffer of `bytes`.
+    pub(crate) fn index_base(&self, bytes: u64) -> u32 {
+        u32::try_from(u64::from(self.capacity(bytes)) * u64::from(self.group_stride_bytes))
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Indices a group slot.
+    pub(crate) fn indices(&self) -> u32 {
+        3 * self.max_primitives
     }
 
     /// Vertices an instance (a group slot) of the draw.
@@ -841,9 +860,11 @@ fn emulated_mesh(
     drop(ranges);
     let depth_bounds = g.depth_bounds && host.depth_bounds();
     let state = g.describe();
+    let indexed_vs = emu.vs_indexed_dxil.as_ref().filter(|_| crate::host::mesh_indexed());
+    let vs_dxil = indexed_vs.unwrap_or(&emu.vs_dxil);
     let vs = D3D12_SHADER_BYTECODE {
-        pShaderBytecode: emu.vs_dxil.as_ptr().cast(),
-        BytecodeLength: emu.vs_dxil.len(),
+        pShaderBytecode: vs_dxil.as_ptr().cast(),
+        BytecodeLength: vs_dxil.len(),
     };
     let ps_code = ps.and_then(|ps| ps.translated()).map_or(
         D3D12_SHADER_BYTECODE::default(),
@@ -935,6 +956,7 @@ fn emulated_mesh(
             vs_param,
             max_primitives: emu.max_primitives,
             group_stride_bytes: emu.group_stride_bytes,
+            indexed: indexed_vs.is_some(),
         })),
         name: format!("{shaders:?}"),
         slots: 0,

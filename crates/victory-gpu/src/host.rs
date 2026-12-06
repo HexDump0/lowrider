@@ -3848,14 +3848,19 @@ pub(crate) struct MeshEmuBuffers {
     pub(crate) ring: Option<(ID3D12Resource, u64)>,
 }
 
-/// Slots of [`MeshEmuBuffers::ring`] (4 MiB): a chunk comes round again
-/// after 4,096 chunks taken, many frames after the list that last had it ran.
-pub(crate) const MESH_RING_SLOTS: u32 = 1 << 18;
+/// Slots of [`MeshEmuBuffers::ring`] (8 MiB): a chunk comes round again
+/// after 2,048 chunks taken, many frames after the list that last had it ran.
+pub(crate) const MESH_RING_SLOTS: u32 = 1 << 17;
+/// Bytes of a ring slot: the draw's arguments `{3 * p, groups, 0, 0}`, then
+/// at [`MESH_INDEXED_ARGS`] the indexed draw's `{indices, 1, 0, 0, 0}`.
+pub(crate) const MESH_SLOT_BYTES: u64 = 64;
+pub(crate) const MESH_INDEXED_ARGS: u64 = 16;
 /// Slots a list takes from the ring at a time, for one primitive count.
 pub(crate) const MESH_CHUNK: u32 = 64;
 static MESH_CHUNKS_TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Sets `count` draw-argument slots from `first` to `{value, 0, 0, 0}`.
+/// Sets `count` draw-argument slots from `first` ([`MESH_SLOT_BYTES`]):
+/// `{value, 0, 0, 0}`, then `{0, 1, 0, 0, 0}` at [`MESH_INDEXED_ARGS`].
 const MESH_RESET: &str = r#"
 #define RS "UAV(u0), RootConstants(num32BitConstants=3,b0)"
 RWByteAddressBuffer slots:register(u0);
@@ -3864,7 +3869,10 @@ cbuffer Params:register(b0){uint first;uint count;uint value;};
 [numthreads(64,1,1)]
 void main(uint tid:SV_DispatchThreadID){
  if(tid>=count)return;
- slots.Store4(16*(first+tid),uint4(value,0,0,0));
+ uint at=64*(first+tid);
+ slots.Store4(at,uint4(value,0,0,0));
+ slots.Store4(at+16,uint4(0,1,0,0));
+ slots.Store4(at+32,uint4(0,0,0,0));
 }
 "#;
 
@@ -3936,6 +3944,24 @@ pub(crate) fn mesh_precise() -> bool {
     })
 }
 
+/// Whether emulated mesh programs without outputs per primitive are drawn
+/// indexed (`VICTORY_MESH_INDEXED`, on by default; needs
+/// [`mesh_precise`]): the compute half writes three indices a primitive,
+/// culled ones of no area, and the vertex shader runs once a vertex the
+/// card's vertex reuse finds instead of three times a primitive, every
+/// primitive slot of every group included (Tellusim's mesh shader
+/// emulation). `=0`: the pass-through draw of before, with the same
+/// translations (both vertex shaders are kept), so no re-warm.
+pub(crate) fn mesh_indexed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_MESH_INDEXED").is_none_or(|v| v != "0");
+        let on = asked && mesh_precise();
+        tracing::info!(asked, on, "indexed draws of emulated mesh programs (VICTORY_MESH_INDEXED)");
+        on
+    })
+}
+
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for MeshEmuBuffers {}
 // SAFETY: as above.
@@ -3943,7 +3969,8 @@ unsafe impl Sync for MeshEmuBuffers {}
 
 impl Host {
     /// The buffers of emulated mesh draws, made at the first. The output is
-    /// `VICTORY_MESH_SLOT_MB` (8 to 1024, 64 by default) MiB: it bounds the
+    /// `VICTORY_MESH_SLOT_MB` (8 to 1024, 96 by default: a third of it the
+    /// groups' indices) MiB: it bounds the
     /// groups of one indirect execution (a direct dispatch is cut to fit).
     pub(crate) fn mesh_emu_buffers(&self) -> Option<&'static MeshEmuBuffers> {
         static BUFFERS: OnceLock<Option<MeshEmuBuffers>> = OnceLock::new();
@@ -3952,7 +3979,7 @@ impl Host {
                 let mb = std::env::var("VICTORY_MESH_SLOT_MB")
                     .ok()
                     .and_then(|v| v.trim().parse::<u64>().ok())
-                    .map_or(64, |mb| mb.clamp(8, 1024));
+                    .map_or(96, |mb| mb.clamp(8, 1024));
                 let out_size = mb << 20;
                 let out = self.uav_buffer(out_size)?;
                 let meta = self.uav_buffer(256)?;
@@ -3974,7 +4001,7 @@ impl Host {
                 crate::host::name(&out, || "emulated mesh output".into());
                 crate::host::name(&meta, || "emulated mesh arguments".into());
                 let ring = (std::env::var_os("VICTORY_MESH_PRECISE").is_none_or(|v| v != "0"))
-                    .then(|| self.uav_buffer(16 * u64::from(MESH_RING_SLOTS)))
+                    .then(|| self.uav_buffer(MESH_SLOT_BYTES * u64::from(MESH_RING_SLOTS)))
                     .flatten()
                     .map(|r| {
                         crate::host::name(&r, || "emulated mesh argument ring".into());

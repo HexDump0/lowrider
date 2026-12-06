@@ -824,6 +824,8 @@ pub struct EmulatedDraw<'a> {
     pub groups: u32,
     /// Groups take their slots from the counter (indirect executions).
     pub counted: bool,
+    /// The draw half is the indexed one (`MeshEmulation::vs_indexed_dxil`).
+    pub indexed: bool,
     pub emulation: &'a super::MeshEmulation,
 }
 
@@ -1056,7 +1058,10 @@ impl Host {
                         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         ..buf_desc(size)
                     };
-                    let bytes = u64::from(e.emulation.group_stride_bytes) * u64::from(e.groups);
+                    let bytes = (u64::from(e.emulation.group_stride_bytes)
+                        + 12 * u64::from(e.emulation.max_primitives))
+                        * u64::from(e.groups);
+                    let index_base = e.emulation.index_base(bytes);
                     let out = make(
                         D3D12_HEAP_TYPE_DEFAULT,
                         &uav(bytes.max(4)),
@@ -1071,7 +1076,7 @@ impl Host {
                     )?;
                     list.SetComputeRootSignature(e.root);
                     list.SetPipelineState(e.pso);
-                    let ctrl = [0, e.groups, u32::from(e.counted), 0];
+                    let ctrl = [0, e.groups, u32::from(e.counted), index_base as u32];
                     list.SetComputeRoot32BitConstants(e.params[0], 4, ctrl.as_ptr().cast(), 0);
                     list.SetComputeRootUnorderedAccessView(e.params[1], out.GetGPUVirtualAddress());
                     list.SetComputeRootUnorderedAccessView(e.params[2], meta.GetGPUVirtualAddress());
@@ -1079,10 +1084,20 @@ impl Host {
                     list.ResourceBarrier(&[transition(
                         &out,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+                                | D3D12_RESOURCE_STATE_INDEX_BUFFER.0,
+                        ),
                     )]);
                     list.SetPipelineState(pso);
                     let at = out.GetGPUVirtualAddress();
+                    if e.indexed {
+                        list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                            BufferLocation: at + index_base,
+                            SizeInBytes: (bytes - index_base) as u32,
+                            Format: DXGI_FORMAT_R32_UINT,
+                        }));
+                    }
                     keep.push(out);
                     keep.push(meta);
                     Some((at, e))
@@ -1138,7 +1153,11 @@ impl Host {
                 );
             }
             if let Some((_, e)) = emu_out {
-                list.DrawInstanced(3 * e.emulation.max_primitives, e.groups, 0, 0);
+                if e.indexed {
+                    list.DrawIndexedInstanced(3 * e.emulation.max_primitives * e.groups, 1, 0, 0, 0);
+                } else {
+                    list.DrawInstanced(3 * e.emulation.max_primitives, e.groups, 0, 0);
+                }
             } else if d.mesh_groups > 0 {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);

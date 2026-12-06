@@ -448,11 +448,15 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
     match &s.mesh_emulation {
         None => {}
         Some(e) => {
-            word(&mut out, 1);
+            word(&mut out, if e.vs_indexed_dxil.is_some() { 2 } else { 1 });
             word(&mut out, e.vs_dxil.len() as u32);
             out.extend(&e.vs_dxil);
             for v in [e.max_vertices, e.max_primitives, e.group_stride_bytes] {
                 word(&mut out, v);
+            }
+            if let Some(vs) = &e.vs_indexed_dxil {
+                word(&mut out, vs.len() as u32);
+                out.extend(vs);
             }
         }
     }
@@ -533,11 +537,12 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     }
     let mesh_emulation = match if r.0.is_empty() { 0 } else { r.word()? } {
         0 => None,
-        1 => Some(MeshEmulation {
+        tag @ (1 | 2) => Some(MeshEmulation {
             vs_dxil: r.list()?,
             max_vertices: r.word()?,
             max_primitives: r.word()?,
             group_stride_bytes: r.word()?,
+            vs_indexed_dxil: if tag == 2 { Some(r.list()?) } else { None },
         }),
         _ => return None,
     };

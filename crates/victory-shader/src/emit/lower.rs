@@ -515,6 +515,28 @@ fn mesh_emu_vs(
     outputs: Vec<SigElement>,
     prims: Vec<SigElement>,
 ) -> super::MeshEmulation {
+    // Indexed: none of the program's outputs is per primitive (a vertex is
+    // shared by the primitives that name it).
+    let indexed = prims.iter().all(|e| e.row.is_none())
+        .then(|| mesh_emu_vs_with(emu, mesh, outputs.clone(), Vec::new(), true).vs_dxil);
+    super::MeshEmulation {
+        vs_indexed_dxil: indexed,
+        ..mesh_emu_vs_with(emu, mesh, outputs, prims, false)
+    }
+}
+
+/// [`mesh_emu_vs`]: `indexed`, the vertex shader of an indexed draw whose
+/// index `slot * max_vertices + v` names vertex `v` of group slot `slot`
+/// (the compute half writes them, `Lower::mesh_emu_store_indices`); it reads
+/// no primitive and culls nothing (a culled primitive's indices have no
+/// area).
+fn mesh_emu_vs_with(
+    emu: &MeshEmuState,
+    mesh: super::shader::Mesh,
+    outputs: Vec<SigElement>,
+    prims: Vec<SigElement>,
+    indexed: bool,
+) -> super::MeshEmulation {
     let mut s = Shader::new(false);
     let input = |name: &str, kind: u8, row: u32| SigElement {
         name: name.into(),
@@ -528,7 +550,11 @@ fn mesh_emu_vs(
         usage: 1,
         half: false,
     };
-    s.inputs = vec![input("SV_VertexID", 1, 0), input("SV_InstanceID", 2, 1)];
+    s.inputs = if indexed {
+        vec![input("SV_VertexID", 1, 0)]
+    } else {
+        vec![input("SV_VertexID", 1, 0), input("SV_InstanceID", 2, 1)]
+    };
     let rows = outputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
     // (output id, record dword, float, position, per-primitive)
     let mut reads: Vec<(u32, u32, bool, bool, bool)> = Vec::new();
@@ -558,6 +584,44 @@ fn mesh_emu_vs(
     let c0 = s.m.i8(0);
     let one = s.m.i32(1);
     let vid = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &[z, z, c0, iu]);
+    if indexed {
+        let verts = s.m.i32(mesh.max_vertices.max(1));
+        let group = s.m.bin(b, Bin::UDiv, vid, verts);
+        let vertex = s.m.bin(b, Bin::URem, vid, verts);
+        let stride = s.m.i32(emu.group_stride_bytes);
+        let base = s.m.bin(b, Bin::Mul, group, stride);
+        let vbytes = s.m.i32(emu.vertex_dwords * 4);
+        let vat = s.m.bin(b, Bin::Mul, vertex, vbytes);
+        let voff = s.m.i32(emu.verts_offset);
+        let vat = s.m.bin(b, Bin::Add, vat, voff);
+        let vat = s.m.bin(b, Bin::Add, base, vat);
+        let (mask, align) = (s.m.i8(1), s.m.i32(4));
+        let mut cols: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
+        for (id, dword, float, _position, _primitive) in reads {
+            let at = s.m.i32(dword * 4);
+            let at = s.m.bin(b, Bin::Add, vat, at);
+            let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[srv, at, iu, mask, align]);
+            let f = s.m.extract(b, r, 0);
+            let col = cols.entry(id).or_insert(0);
+            let ch = s.m.i8(*col);
+            *col += 1;
+            let idv = s.m.i32(id);
+            if float {
+                s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[idv, z, ch, f]);
+            } else {
+                let x = s.m.cast(b, Cast::Bitcast, f, i32t);
+                s.op(b, "storeOutput.i32", Attr::NoUnwind, void, 5, &[idv, z, ch, x]);
+            }
+        }
+        s.m.terminate(b, Term::Ret);
+        return super::MeshEmulation {
+            vs_dxil: s.finish(),
+            vs_indexed_dxil: None,
+            max_vertices: mesh.max_vertices,
+            max_primitives: mesh.max_primitives,
+            group_stride_bytes: emu.group_stride_bytes,
+        };
+    }
     let group = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &[one, z, c0, iu]);
     let k3 = s.m.i32(3);
     let prim = s.m.bin(b, Bin::UDiv, vid, k3);
@@ -619,6 +683,7 @@ fn mesh_emu_vs(
     s.m.terminate(b, Term::Ret);
     super::MeshEmulation {
         vs_dxil: s.finish(),
+        vs_indexed_dxil: None,
         max_vertices: mesh.max_vertices,
         max_primitives: mesh.max_primitives,
         group_stride_bytes: emu.group_stride_bytes,
@@ -729,6 +794,13 @@ struct MeshEmuState {
     in_bounds: V,
     /// The byte address of the group's slot (set by the prologue).
     group_base: V,
+    /// The group's slot (set by the prologue).
+    group: V,
+    /// Bytes into the output of the index region: three indices a primitive,
+    /// `3 * max_primitives` a group slot, each `slot * max_vertices + vertex`
+    /// (the constants' fourth word).
+    idx_base: V,
+    max_vertices: u32,
 }
 
 struct Lower<'a> {
@@ -2868,6 +2940,9 @@ impl<'a> Lower<'a> {
                     flags: s.m.extract(s.entry, ctrl, 2),
                     in_bounds: f,
                     group_base: z,
+                    group: z,
+                    idx_base: s.m.extract(s.entry, ctrl, 3),
+                    max_vertices: ms.max_vertices,
                 });
             } else {
                 s.mesh = Some(mesh);
@@ -7705,6 +7780,27 @@ impl<'a> Lower<'a> {
             78,
             &[meta_uav, umin, four, iu, iu, capacity],
         );
+        // The indexed draw's index count at byte 16: three a primitive of
+        // each group, held at the slots' as the count is.
+        let sixteen = self.s.m.i32(16);
+        let per_group = self.s.m.i32(3 * mesh.max_primitives);
+        self.s.op(
+            take,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[meta_uav, z, sixteen, iu, iu, per_group],
+        );
+        let most = self.s.m.bin(take, Bin::Mul, capacity, per_group);
+        self.s.op(
+            take,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[meta_uav, umin, sixteen, iu, iu, most],
+        );
         let at = self.s.m.element(take, shared, z);
         self.s.m.store(take, at, slot);
         self.s.m.terminate(take, Term::Br(taken));
@@ -7723,6 +7819,7 @@ impl<'a> Lower<'a> {
         if let Some(emu) = self.mesh_emu.as_mut() {
             emu.in_bounds = in_bounds;
             emu.group_base = group_base;
+            emu.group = group;
         }
         let max_p = self.s.m.i32(mesh.max_primitives);
         let cull = self.s.m.i32(0x8000_0000);
@@ -7754,9 +7851,49 @@ impl<'a> Lower<'a> {
                 140,
                 &[out_uav, addr, iu, cull, iu, iu, iu, mask, four],
             );
+            // Its indices: three of the group's first vertex (no area).
+            self.mesh_emu_store_indices(index, None);
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// An emulated mesh program's primitive `prim` of its group in the index
+    /// region (`MeshEmuState::idx_base`): `corners`' vertices of the group's
+    /// slot, or (`None`) three of its first vertex, a primitive of no area.
+    fn mesh_emu_store_indices(&mut self, prim: V, corners: Option<[V; 3]>) {
+        let Some((out_uav, group, idx_base, max_vertices)) = self
+            .mesh_emu
+            .as_ref()
+            .map(|e| (e.out_uav, e.group, e.idx_base, e.max_vertices))
+        else {
+            return;
+        };
+        let c = self.cur;
+        let void = self.s.t.void;
+        let verts = self.s.m.i32(max_vertices.max(1));
+        let first = self.s.m.bin(c, Bin::Mul, group, verts);
+        let at = self.s.m.i32(3);
+        let at = self.s.m.bin(c, Bin::Mul, prim, at);
+        let per_group = self.s.m.i32(3 * self.mesh_info.map_or(0, |m| m.max_primitives));
+        let row = self.s.m.bin(c, Bin::Mul, group, per_group);
+        let at = self.s.m.bin(c, Bin::Add, row, at);
+        let k2 = self.s.m.i32(2);
+        let at = self.s.m.bin(c, Bin::Shl, at, k2);
+        let at = self.s.m.bin(c, Bin::Add, idx_base, at);
+        let [a, b, d] = match corners {
+            Some(k) => k.map(|v| self.s.m.bin(c, Bin::Add, first, v)),
+            None => [first; 3],
+        };
+        let (iu, mask, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(7), self.s.m.i32(4));
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[out_uav, at, iu, a, b, d, iu, mask, align],
+        );
     }
 
     /// The group id `c` the program sees: an emulated direct dispatch is cut
@@ -19268,6 +19405,9 @@ impl<'a> Lower<'a> {
                 140,
                 &[out_uav, addr, iu, word, iu, iu, iu, mask, align],
             );
+            let zero_area = [z; 3];
+            let corners: [V; 3] = std::array::from_fn(|k| self.s.m.select(c, culled, zero_area[k], indices[k]));
+            self.mesh_emu_store_indices(flat, Some(corners));
         } else {
             let mut args = vec![flat];
             for i in indices {

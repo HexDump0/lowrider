@@ -5266,6 +5266,10 @@ impl State {
         }
         let x = x.min(65_535);
         let precise = crate::host::mesh_precise().then(|| list.list.precise()).flatten().cloned();
+        if emu.indexed && precise.is_none() {
+            return false;
+        }
+        let index_base = emu.index_base(bufs.out_size);
         let l = &list.list;
         let mut done = 0;
         while done < x {
@@ -5278,7 +5282,7 @@ impl State {
             if !self.bind_emulated(list, emu) {
                 return false;
             }
-            let ctrl = [done, capacity, 0, 0];
+            let ctrl = [done, capacity, 0, index_base];
             // SAFETY: an open list with the compute half bound; the buffers
             // live as long as the process.
             unsafe {
@@ -5301,7 +5305,12 @@ impl State {
                 unsafe {
                     l.SetGraphicsRootShaderResourceView(emu.vs_param, bufs.out_gpu);
                     l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
-                    l.DrawInstanced(emu.vertices(), chunk, 0, 0);
+                    if emu.indexed {
+                        self.emulated_indices(list, emu, bufs, chunk);
+                        l.DrawIndexedInstanced(chunk * emu.indices(), 1, 0, 0, 0);
+                    } else {
+                        l.DrawInstanced(emu.vertices(), chunk, 0, 0);
+                    }
                 }
             }
             // SAFETY: an open list; the output back to unordered access.
@@ -5387,9 +5396,12 @@ impl State {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
         }
+        if emu.indexed {
+            return false;
+        }
         let mut drawn = self.bind_emulated(list, emu);
         if drawn {
-            let ctrl = [0, capacity, 1, 0];
+            let ctrl = [0, capacity, 1, emu.index_base(bufs.out_size)];
             // SAFETY: an open list with the compute half bound; the clamped
             // records and the count are kept by the list.
             unsafe {
@@ -5484,6 +5496,15 @@ impl State {
         ),
         count: Option<(&ID3D12Resource, u64)>,
     ) -> bool {
+        const DRAW_INDEXED: u32 = 1;
+        let indexed_draw = if emu.indexed {
+            let Some(sig) = host_signature(DRAW_INDEXED, 20) else {
+                return false;
+            };
+            Some(sig)
+        } else {
+            None
+        };
         let (slot, fresh) = list.mesh_slot(primitives);
         let l = &list.list;
         if let Some(first) = fresh {
@@ -5501,7 +5522,8 @@ impl State {
             self.host_roots[1] = 0;
             self.host_pipeline = 0;
         }
-        let slot_gpu = ring_gpu + 16 * u64::from(slot);
+        let slot_at = crate::host::MESH_SLOT_BYTES * u64::from(slot);
+        let slot_gpu = ring_gpu + slot_at;
         // The output's readers before done; the slots set, if just now.
         // SAFETY: an open list; live buffers.
         unsafe {
@@ -5513,7 +5535,7 @@ impl State {
         }
         let mut drawn = self.bind_emulated(list, emu);
         if drawn {
-            let ctrl = [0, capacity, 1, 0];
+            let ctrl = [0, capacity, 1, emu.index_base(bufs.out_size)];
             // SAFETY: an open list with the compute half bound; the clamped
             // records and the count are kept by the list.
             unsafe {
@@ -5540,7 +5562,13 @@ impl State {
             unsafe {
                 l.SetGraphicsRootShaderResourceView(emu.vs_param, bufs.out_gpu);
                 l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
-                l.ExecuteIndirect(&draw, 1, ring, 16 * u64::from(slot), None, 0);
+                match indexed_draw {
+                    Some(sig) => {
+                        self.emulated_indices(list, emu, bufs, capacity);
+                        l.ExecuteIndirect(&sig, 1, ring, slot_at + crate::host::MESH_INDEXED_ARGS, None, 0);
+                    }
+                    None => l.ExecuteIndirect(&draw, 1, ring, slot_at, None, 0),
+                }
             }
         }
         if self.topology_set {
@@ -5551,6 +5579,26 @@ impl State {
             self.drew(list, Some(p));
         }
         drawn
+    }
+
+    /// Binds the index region of the emulated mesh output, `groups` group
+    /// slots of it, for an indexed draw half; the title's index buffer is
+    /// set again at its next indexed draw.
+    fn emulated_indices(
+        &mut self,
+        list: &HostList,
+        emu: &EmulatedMesh,
+        bufs: &crate::host::MeshEmuBuffers,
+        groups: u32,
+    ) {
+        let view = D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: bufs.out_gpu + u64::from(emu.index_base(bufs.out_size)),
+            SizeInBytes: groups.saturating_mul(4 * emu.indices()),
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+        };
+        // SAFETY: an open list; the buffer lives as long as the process.
+        unsafe { list.list.IASetIndexBuffer(Some(&view)) };
+        self.index_set = None;
     }
 
     /// The walls trace (`crate::host::walls_trace`): one log line per
@@ -6880,8 +6928,12 @@ fn builder_burst(nanos: u64) {
 type Use = (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS);
 /// The compute half's writes (and the slot reset's).
 const OUT_WRITE: Use = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
-/// The pass-through vertex shader's reads.
-const OUT_READ: Use = (D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+/// The pass-through vertex shader's reads, and the indexed draw's of its
+/// indices.
+const OUT_READ: Use = (
+    D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_INDEX_INPUT.0),
+    D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0),
+);
 /// The indirect draw's argument read.
 const ARGS_READ: Use = (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
 
