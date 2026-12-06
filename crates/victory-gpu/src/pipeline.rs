@@ -642,6 +642,10 @@ static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 /// left out), separated by anything else, and one frame in how many each
 /// runs in: none (0), or what the last line `%<2..15>` above it says (`%0`:
 /// none again). Of a hash named twice the less it runs counts.
+/// `%<n>+<phase>` (phase below n) runs them in the frames whose number is
+/// `phase` past a multiple of n, so that two groups of the same n can take
+/// turns (the RX 580's two clouds passes, ~25 ms each: `%4` ran both in one
+/// frame of four). The value is `n | phase << 8` ([`runs_in`]).
 ///
 /// After the RX 580 fork of VIctory (bymsec/victory-rx580, GPL-3.0-or-later),
 /// whose skip lists (`rx580/skip/*.txt`) name groups of the title's passes.
@@ -654,13 +658,22 @@ fn parse_skip_hashes(value: &str) -> HashMap<String, u32> {
             continue;
         }
         if let Some(n) = line.strip_prefix('%') {
-            every = n.trim().parse().ok().filter(|n| (2..=15).contains(n)).unwrap_or(0);
+            let (n, phase) = n.split_once('+').unwrap_or((n, "0"));
+            let n: u32 = n.trim().parse().ok().filter(|n| (2..=15).contains(n)).unwrap_or(0);
+            let phase: u32 = phase.trim().parse().ok().filter(|&p| p < n).unwrap_or(0);
+            every = n | phase << 8;
             continue;
         }
         let words = line.split(|c: char| !c.is_ascii_alphanumeric());
         for hash in words.filter(|w| w.len() == 16 && w.bytes().all(|b| b.is_ascii_hexdigit())) {
             let e = all.entry(hash.to_ascii_lowercase()).or_insert(every);
-            *e = if *e == 0 || every == 0 { 0 } else { every.max(*e) };
+            *e = if *e == 0 || every == 0 {
+                0
+            } else if every & 0xff >= *e & 0xff {
+                every
+            } else {
+                *e
+            };
         }
     }
     all
@@ -742,8 +755,16 @@ pub(crate) fn is_skipped(this: This) -> bool {
     match skipped_shader(pipeline(this)) {
         None => false,
         Some((_, 0)) => true,
-        Some((_, n)) => !crate::frame::current().is_multiple_of(u64::from(n)),
+        Some((_, n)) => !runs_in(n, crate::frame::current()),
     }
+}
+
+/// Whether a skipped shader of `every` ([`parse_skip_hashes`]: one frame in
+/// `every & 0xff`, `every >> 8` past a multiple) runs in `frame`.
+#[cfg(windows)]
+fn runs_in(every: u32, frame: u64) -> bool {
+    let (n, phase) = (u64::from(every & 0xff), u64::from(every >> 8));
+    n != 0 && frame % n == phase
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1126,14 +1147,31 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
-        assert_eq!(
-            super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
-            ["0123456789abcdef", "0011223344556677"]
+        let mut got: Vec<String> =
+            super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,")
+                .into_keys()
+                .collect();
+        got.sort();
+        assert_eq!(got, ["0011223344556677", "0123456789abcdef"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn skip_groups_take_turns_by_phase() {
+        let all = super::parse_skip_hashes(
+            "%4\naaaaaaaaaaaaaaaa\n%4+2\nbbbbbbbbbbbbbbbb\n%4+9\ncccccccccccccccc\n%0\ndddddddddddddddd",
         );
+        let runs = |h: &str| (0..8).filter(|&f| super::runs_in(all[h], f)).collect::<Vec<u64>>();
+        assert_eq!(runs("aaaaaaaaaaaaaaaa"), [0, 4]);
+        assert_eq!(runs("bbbbbbbbbbbbbbbb"), [2, 6]);
+        // A phase not below n is none.
+        assert_eq!(runs("cccccccccccccccc"), [0, 4]);
+        assert_eq!(all["dddddddddddddddd"], 0);
+        assert!(runs("dddddddddddddddd").is_empty());
     }
 
     use super::*;

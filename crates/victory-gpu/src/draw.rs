@@ -580,6 +580,80 @@ pub(crate) struct State {
     groups: Option<GroupsProbe>,
 }
 
+/// `VICTORY_DISPATCH_PROBE=<hash>,...` (diagnostics builds): one in four
+/// (the first 100), the clamped records (up to 8) of indirect dispatches of programs
+/// whose name holds one of the hashes are read back and logged when the list
+/// has run: how many groups they really ran.
+#[cfg(feature = "diagnostics")]
+fn probe_dispatch(
+    list: &HostList,
+    name: &str,
+    (bounded, at): (&ID3D12Resource, u64),
+    (stride, max): (u32, u32),
+    counted: bool,
+) {
+    static HASHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        std::env::var("VICTORY_DISPATCH_PROBE")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    static TAKEN: AtomicU64 = AtomicU64::new(0);
+    if hashes.is_empty()
+        || !hashes.iter().any(|h| name.contains(h.as_str()))
+        || TAKEN.fetch_add(1, Ordering::Relaxed) % 4 != 0
+        || TAKEN.load(Ordering::Relaxed) > 400
+    {
+        return;
+    }
+    let records = max.clamp(1, 8);
+    let bytes = u64::from(stride) * u64::from(records);
+    let Some(back) = crate::host::host().and_then(|h| h.read_back_buffer(bytes)) else {
+        return;
+    };
+    // SAFETY: an open list; the clamped records are kept by the list, in the
+    // argument state between uses.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(
+            bounded,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        list.list.CopyBufferRegion(&back, 0, bounded, at, bytes);
+        list.list.ResourceBarrier(&[crate::host::transition(
+            bounded,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        )]);
+    }
+    let (name, frame) = (name.to_owned(), crate::frame::current());
+    list.after_gpu(move || {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a read-back buffer of ours the list has written.
+        unsafe {
+            if back.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+                let words = std::slice::from_raw_parts(data.cast::<u32>(), (bytes / 4) as usize);
+                let per = (stride / 4) as usize;
+                let groups: Vec<[u32; 3]> = (0..records as usize)
+                    .map(|r| [words[r * per], words[r * per + 1], words[r * per + 2]])
+                    .collect();
+                back.Unmap(0, None);
+                tracing::info!(
+                    frame,
+                    name = %name,
+                    max,
+                    counted,
+                    ?groups,
+                    "indirect dispatch probe (VICTORY_DISPATCH_PROBE)"
+                );
+            }
+        }
+    });
+}
+
 /// `VICTORY_MESH_GROUPS=1` (diagnostics builds): every 40th frame, the
 /// group count each indirect emulated mesh execution ended with is copied
 /// from its argument slot to a read-back buffer of the list's, with the
@@ -6807,6 +6881,10 @@ impl State {
                 p.pso.as_raw() as usize,
                 &p.name,
             );
+        }
+        #[cfg(feature = "diagnostics")]
+        if kind == DISPATCH {
+            probe_dispatch(list, &p.name, (&bounded, at), (stride, max), counter.is_some());
         }
         if kind == DISPATCH {
             self.buffers_written();
