@@ -131,7 +131,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use lower::{
     DEAD_MARK, DEAD_MARKS, emulate_mesh, host_bvh, host_settings, quad_guard_on, set_emulate_mesh,
-    host_min_wave, set_host_bvh, set_host_max_wave, set_host_min_wave, set_host_rdna,
+    host_min_wave, set_host_bvh, set_host_gcn_legacy, set_host_max_wave, set_host_min_wave,
+    set_host_rdna,
     set_thread_max_wave,
 };
 pub use node_probe::{

@@ -2729,11 +2729,21 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
 /// Whether the hardware adapter is an AMD RDNA card's: what the translator
 /// writes for one ([`super::rdna`]) holds there.
 fn rdna_card() -> bool {
+    amd_waves() == Some((32, 64))
+}
+
+/// Whether the hardware adapter is an AMD GCN card's (waves of 64 alone,
+/// such as Polaris): [`super::rdna::LEGACY`] holds there too
+/// ([`super::lower::set_host_gcn_legacy`]).
+fn gcn_card() -> bool {
+    amd_waves() == Some((64, 64))
+}
+
+/// The narrowest and widest waves of the hardware adapter, if it is AMD's.
+fn amd_waves() -> Option<(u32, u32)> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::*;
-    let Ok(host) = Host::new(false) else {
-        return false;
-    };
+    let host = Host::new(false).ok()?;
     let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
     // SAFETY: plain queries.
     unsafe {
@@ -2741,16 +2751,90 @@ fn rdna_card() -> bool {
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
             .is_ok_and(|d| d.VendorId == 0x1002);
-        amd && host
+        let told = host
             .device
             .CheckFeatureSupport(
                 D3D12_FEATURE_D3D12_OPTIONS1,
                 (&raw mut waves).cast(),
                 size_of_val(&waves) as u32,
             )
-            .is_ok()
-            && waves.WaveLaneCountMin == 32
-            && waves.WaveLaneCountMax == 64
+            .is_ok();
+        (amd && told).then_some((waves.WaveLaneCountMin, waves.WaveLaneCountMax))
+    }
+}
+
+/// On a GCN card (Polaris), the legacy product's one-comparison form
+/// ([`super::rdna::LEGACY`], which Mesa makes one `v_mul_legacy_f32` of)
+/// gives what the spelled-out one gives, denormals (taken as zero) and
+/// non-finite factors included; a zero may have the other sign.
+#[test]
+fn gcn_legacy_form_gives_what_the_spelled_out_one_gives() {
+    if !gcn_card() {
+        eprintln!("no GCN card; skipped");
+        return;
+    }
+    const MINUS_ONE: u16 = 243;
+    let (a, b) = (vgpr(1), vgpr(2));
+    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
+    let bodies: [(&str, Vec<u32>); 4] = [
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec()),
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec()),
+        (
+            "mul_legacy by a constant",
+            vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(),
+        ),
+        (
+            "mul_legacy of a saturated",
+            [saturated, vop3(0x107, 0, vgpr(5), b, 0)].concat(),
+        ),
+    ];
+    let numbers = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.0,
+        0.3,
+        -2.5e-7,
+        3e38,
+        f32::from_bits(1),
+        f32::from_bits(0x8040_0000),
+        f32::MIN_POSITIVE,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let mut cases = Vec::new();
+    for x in numbers {
+        for y in numbers {
+            cases.push([x.to_bits(), y.to_bits(), 0, 0]);
+        }
+    }
+    for (name, body) in bodies {
+        let mut got: Vec<Vec<u32>> = Vec::new();
+        let mut written = Vec::new();
+        for bits in [0, super::rdna::LEGACY] {
+            lower::TEST_RDNA.set(Some(bits));
+            let shader = build_valu_cs(&body);
+            lower::TEST_RDNA.set(None);
+            written.push(shader.dxil.clone());
+            let mut all = Vec::new();
+            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| {
+                all.push(r)
+            });
+            got.push(all);
+        }
+        if name == "mul_legacy" {
+            assert_ne!(written[0], written[1], "{name}: written alike");
+        }
+        for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
+            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+            let same = was == is || x.is_nan() && y.is_nan() || x == 0.0 && y == 0.0;
+            assert!(
+                same,
+                "{name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})",
+                case.map(f32::from_bits)
+            );
+        }
     }
 }
 

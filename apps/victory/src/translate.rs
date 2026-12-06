@@ -315,9 +315,12 @@ pub fn run(
         victory_shader::emit::set_host_max_wave(lanes);
     }
     // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
-    victory_shader::emit::set_host_rdna(
-        std::env::var_os("VICTORY_HOST_RDNA")
-            .map_or_else(|| host_caps.is_some_and(|(_, rdna)| rdna), |v| v == "1"),
+    let rdna = std::env::var_os("VICTORY_HOST_RDNA")
+        .map_or_else(|| host_caps.is_some_and(|(_, rdna)| rdna), |v| v == "1");
+    victory_shader::emit::set_host_rdna(rdna);
+    // `VICTORY_GCN_LEGACY=1`: as the game on an older AMD card with it.
+    victory_shader::emit::set_host_gcn_legacy(
+        !rdna && std::env::var("VICTORY_GCN_LEGACY").is_ok_and(|v| v.trim() == "1"),
     );
     let dll = validate.then(Validator::default_path).flatten();
     if validate {

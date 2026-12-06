@@ -2410,6 +2410,20 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+static HOST_GCN_LEGACY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host's shaders run on AMD GCN hardware
+/// (Polaris, Vega) under Mesa, which makes the legacy product's
+/// one-comparison form ([`super::rdna::LEGACY`]) one `v_mul_legacy_f32`
+/// (NIR's `fmulz`) as on RDNA: that bit of [`super::rdna_float`] alone
+/// counts there (`VICTORY_GCN_LEGACY=1`). Measured offline on an RX 580
+/// (RADV, 94 pipelines of one hash prefix, emulated mesh halves included):
+/// 18% fewer instructions, ACO's throughput estimate 10.5% lower, none worse;
+/// the clouds' gather (`bc6ca78d5425c179`) 7,517 -> 5,707 instructions.
+pub fn set_host_gcn_legacy(on: bool) {
+    HOST_GCN_LEGACY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The bits of [`super::rdna`] that count on this host.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
@@ -2418,6 +2432,8 @@ pub(super) fn host_rdna() -> u32 {
     }
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
         super::rdna_float()
+    } else if HOST_GCN_LEGACY.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float() & super::rdna::LEGACY
     } else {
         0
     }

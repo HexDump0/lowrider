@@ -962,9 +962,18 @@ fn create() -> windows::core::Result<Host> {
             victory_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
-            victory_shader::emit::set_host_rdna(
-                amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64,
-            );
+            let rdna = amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
+            victory_shader::emit::set_host_rdna(rdna);
+            // An older AMD card (GCN: Polaris, Vega) under Mesa also makes the
+            // legacy product's short form one instruction (`VICTORY_GCN_LEGACY=1`;
+            // it changes translations, so the cache wants warming again).
+            let gcn_legacy = amd
+                && !rdna
+                && std::env::var("VICTORY_GCN_LEGACY").is_ok_and(|v| v.trim() == "1");
+            victory_shader::emit::set_host_gcn_legacy(gcn_legacy);
+            if gcn_legacy {
+                tracing::info!("legacy products as v_mul_legacy_f32 (VICTORY_GCN_LEGACY)");
+            }
         }
         // Mesh programs as compute and a vertex shader on a card without mesh
         // shaders (`VICTORY_MESH_EMULATE`: 1 also with them, 0 never), before
