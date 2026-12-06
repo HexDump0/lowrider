@@ -201,6 +201,15 @@ pub fn run(
             victory_hle::modules::fidelityfx::use_host_dir(dir)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
+            // Frame generation feeds on the host's upscales, which host FSR
+            // makes as `VICTORY_FSR_4K` does (Series S on 8 GB cards: frame
+            // generation without the Series X profile's memory).
+            if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1" || v == "4") {
+                match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
+                    Ok(dll) => println!("frame gen      {dll}"),
+                    Err(why) => eprintln!("VIctory: no frame generation: {why}"),
+                }
+            }
         }
         victory_loader::load(&prepared, &images)?
     };
