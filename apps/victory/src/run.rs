@@ -262,7 +262,9 @@ pub fn run(
     // output) unless run.conf or the command line chose another.
     // `VICTORY_FSR_HOST=1` serves FidelityFX on the host instead;
     // `VICTORY_UPSCALER` always wins over this default.
+    let host_fsr = std::env::var("VICTORY_FSR_HOST").is_ok_and(|v| v.trim() == "1");
     if matches!(console, Console::SeriesS)
+        && !host_fsr
         && std::env::var("VICTORY_UPSCALER").map_or(true, |v| v.trim().is_empty())
     {
         // SAFETY: no title code has run yet.
