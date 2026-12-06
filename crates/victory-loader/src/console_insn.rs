@@ -79,6 +79,128 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     Some(code)
 }
 
+/// The title's wait for a word to change (title+0x4fb0bd0 in its build b99f876b):
+/// `mov rax,rdi; xor ecx,ecx; xor edx,edx; monitorx; mov rdx,[rdi]`, tests, `sub rdx,rsi`,
+/// tests, `mov ecx,2; xor eax,eax; mwaitx` (timed: `ebx` cycles), `mov rdx,[rdi]`. Whether the
+/// `mwaitx` at `at` is that one: its bytes and the ones before it are.
+///
+/// Why: the 3-byte replacement ([`wait_patch`]) waits for nothing, and this loop then calls a
+/// yield (a system call, `NtDelayExecution`, with `getrusage` under Wine) on every pass: the
+/// title's main thread spent 55 % of its samples there (run 9, perf), a whole logical core
+/// beside the threads that submit frames.
+fn word_wait(at: usize) -> bool {
+    let Some(from) = at.checked_sub(0x30) else {
+        return false;
+    };
+    if !readable(from, 0x36) {
+        return false;
+    }
+    // SAFETY: the 0x36 bytes from `from` are readable (asked above).
+    is_word_wait(unsafe { std::slice::from_raw_parts(from as *const u8, 0x36) })
+}
+
+/// [`word_wait`] on the 0x36 bytes that end 6 bytes after the `mwaitx`. Its `monitorx` faults
+/// first and is replaced by a 3-byte NOP ([`wait_patch`]): either form is the wait.
+fn is_word_wait(code: &[u8]) -> bool {
+    const BEFORE: [u8; 7] = [0x48, 0x89, 0xf8, 0x31, 0xc9, 0x31, 0xd2];
+    const LOAD: [u8; 3] = [0x48, 0x8b, 0x17];
+    const SUB: [u8; 3] = [0x48, 0x29, 0xf2];
+    const HINTS: [u8; 7] = [0xb9, 0x02, 0x00, 0x00, 0x00, 0x31, 0xc0];
+    const WAIT: [u8; 6] = [0x0f, 0x01, 0xfb, 0x48, 0x8b, 0x17];
+    code.len() == 0x36
+        && code[..7] == BEFORE
+        && (code[7..10] == [0x0f, 0x01, 0xfa] || code[7..10] == [0x0f, 0x1f, 0x00])
+        && code[10..13] == LOAD
+        && code[0x30 - 0x13..0x30 - 0x10] == SUB
+        && code[0x30 - 7..0x30] == HINTS
+        && code[0x30..] == WAIT
+}
+
+/// The `mwaitx; mov rdx,[rdi]` (6 bytes) of a [`word_wait`] at `at`, as code at `stub`: `pause`
+/// until the word at `[rdi]` is no longer the one the loop compared (`rdx + rsi`), or about
+/// `ebx / 64` passes (at most 65,536: the timer `mwaitx` was given, in cycles); then `rax` and
+/// `rcx` as `mwaitx` leaves them (0 and 2), the displaced load, and back to `at + 6`.
+fn word_wait_stub(at: usize, stub: usize) -> Option<Vec<u8>> {
+    let mut code = vec![
+        0x48, 0x8d, 0x04, 0x32, // lea rax, [rdx + rsi]
+        0x89, 0xd9, // mov ecx, ebx
+        0xc1, 0xe9, 0x06, // shr ecx, 6
+        0x81, 0xf9, 0x00, 0x00, 0x01, 0x00, // cmp ecx, 0x10000
+        0x76, 0x05, // jbe +5
+        0xb9, 0x00, 0x00, 0x01, 0x00, // mov ecx, 0x10000
+        0xff, 0xc1, // inc ecx
+        0xf3, 0x90, // spin: pause
+        0x48, 0x3b, 0x07, // cmp rax, [rdi]
+        0x75, 0x04, // jne out
+        0xff, 0xc9, // dec ecx
+        0x75, 0xf5, // jnz spin
+        0x31, 0xc0, // out: xor eax, eax
+        0xb9, 0x02, 0x00, 0x00, 0x00, // mov ecx, 2
+        0x48, 0x8b, 0x17, // mov rdx, [rdi]
+    ];
+    let end = stub + code.len();
+    code.extend(jump(end, at + 6)?);
+    Some(code)
+}
+
+/// `VICTORY_WORD_WAIT=0`: the title's word wait ([`word_wait`]) keeps the 3-byte replacement.
+fn word_wait_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WORD_WAIT").is_none_or(|v| v != "0"))
+}
+
+/// The stubs made for [`word_wait`]s: where each wait is, and its stub.
+static WORD_WAITS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// The stub for the [`word_wait`] at `at`, made the first time (and its `mwaitx` replaced by a
+/// jump to it, where the six bytes lie within aligned 16): where the faulting thread goes on.
+///
+/// Every thread that faults there is sent to the stub, before and after the jump is in place,
+/// so none is ever between the `mwaitx` and the load the jump covers.
+///
+/// # Safety
+/// `at` is in the title's code, which stays mapped, and [`word_wait`] said yes for it.
+unsafe fn word_wait_at(at: usize) -> Option<usize> {
+    let mut waits = WORD_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, stub)) = waits.iter().find(|(w, _)| *w == at) {
+        return Some(stub);
+    }
+    let stub = {
+        let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+        if stubs.is_none() {
+            *stubs = near(at).map(|place| (place, 0));
+        }
+        let (place, used) = stubs.as_mut()?;
+        let stub = *place + *used;
+        let body = word_wait_stub(at, stub)?;
+        jump(at, stub)?;
+        if *used + body.len() > STUBS_LEN {
+            return None;
+        }
+        // SAFETY: inside the memory made for stubs, which nothing runs yet.
+        unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len()) };
+        *used += body.len().next_multiple_of(16);
+        stub
+    };
+    waits.push((at, stub));
+    if let Some([a, b, c, d, e]) = jump(at, stub) {
+        // SAFETY: the title's code; the jump does what the six bytes did (by way of the stub).
+        let replaced = unsafe {
+            patch(
+                at,
+                [0x0f, 0x01, 0xfb, 0x48, 0x8b, 0x17],
+                [a, b, c, d, e, 0x90],
+            )
+        };
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            replaced,
+            "the title's wait for a word: pause until it changes (VICTORY_WORD_WAIT=0: not)"
+        );
+    }
+    Some(stub)
+}
+
 /// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
 static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
 pub(crate) const STUBS_LEN: usize = 64 << 10;
@@ -425,6 +547,13 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             }
         }
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
+            if what == ConsoleOnly::Mwaitx && len == 3 && word_wait_on() && word_wait(rip) {
+                // SAFETY: the title's code, where its word wait's `mwaitx` just faulted.
+                if let Some(stub) = unsafe { word_wait_at(rip) } {
+                    ctx.Rip = stub as u64;
+                    return CONTINUE_EXECUTION;
+                }
+            }
             // Without a prefix, so 3 bytes: replaced, the next pass does not fault.
             if len == 3
                 && let Some(new) = wait_patch(what)
@@ -606,6 +735,89 @@ mod tests {
             with_patch(word, 0x100e, &[0; 3]).is_none(),
             "crosses into the next sixteen"
         );
+    }
+
+    /// The title's word wait (build b99f876b, title+0x4fb0bd0 to the end of the load after its
+    /// `mwaitx`, at +0x4fb0c00), as the image has it.
+    const TITLE_WORD_WAIT: [u8; 0x36] = [
+        0x48, 0x89, 0xf8, 0x31, 0xc9, 0x31, 0xd2, 0x0f, 0x01, 0xfa, 0x48, 0x8b, 0x17, 0x48, 0x83,
+        0xfa, 0xff, 0x74, 0x4e, 0x4d, 0x85, 0xf6, 0x75, 0x5f, 0x49, 0x39, 0xec, 0x75, 0x6c, 0x48,
+        0x29, 0xf2, 0x4c, 0x85, 0xea, 0x0f, 0x84, 0x42, 0xff, 0xff, 0xff, 0xb9, 0x02, 0x00, 0x00,
+        0x00, 0x31, 0xc0, 0x0f, 0x01, 0xfb, 0x48, 0x8b, 0x17,
+    ];
+
+    #[test]
+    fn the_title_word_wait_is_known_and_nothing_else() {
+        assert!(is_word_wait(&TITLE_WORD_WAIT));
+        // Its monitorx already replaced (it faults first).
+        let mut patched = TITLE_WORD_WAIT;
+        patched[7..10].copy_from_slice(&[0x0f, 0x1f, 0x00]);
+        assert!(is_word_wait(&patched));
+        let mut other = TITLE_WORD_WAIT;
+        other[7..10].copy_from_slice(&[0x90, 0x90, 0x90]);
+        assert!(!is_word_wait(&other));
+        let mut other = TITLE_WORD_WAIT;
+        other[0x30 + 5] = 0x16; // mov rdx, [rsi]: not the load the stub repeats
+        assert!(!is_word_wait(&other));
+        let mut other = TITLE_WORD_WAIT;
+        other[0x30 - 6] = 0x03; // mov ecx, 3
+        assert!(!is_word_wait(&other));
+        assert!(!is_word_wait(&TITLE_WORD_WAIT[1..]));
+    }
+
+    /// Runs a [`word_wait_stub`] made for a wait at the start of a page of our own, whose
+    /// `at + 6` is a `ret`: (rax, rcx, rdx) as it leaves them.
+    fn run_word_wait(word: &u64, compared: u64, rsi: u64, ebx: u32) -> (u64, u64, u64) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        // SAFETY: memory of our own, written and run within its page.
+        unsafe {
+            let page = VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!page.is_null());
+            let at = page as usize;
+            page.add(6).write(0xc3); // ret
+            let stub = at + 64;
+            let code = word_wait_stub(at, stub).unwrap();
+            std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
+            let (rax, rcx, rdx): (u64, u64, u64);
+            std::arch::asm!(
+                "push rbx",
+                "mov ebx, {ebx:e}",
+                "call {stub}",
+                "pop rbx",
+                ebx = in(reg) ebx,
+                stub = in(reg) stub,
+                in("rdi") word as *const u64,
+                in("rsi") rsi,
+                inout("rdx") compared - rsi => rdx,
+                out("rax") rax,
+                out("rcx") rcx,
+            );
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+            (rax, rcx, rdx)
+        }
+    }
+
+    #[test]
+    fn a_word_wait_stub_leaves_as_mwaitx_does_once_the_word_changed() {
+        // The loop compared 40 (rdx = 40 - rsi); the word is 41 now: out at once.
+        let word = 41u64;
+        assert_eq!(run_word_wait(&word, 40, 7, 1 << 30), (0, 2, 41));
+    }
+
+    #[test]
+    fn a_word_wait_stub_gives_up_after_its_timer() {
+        // The word stays what the loop compared: out after about ebx / 64 passes.
+        let word = 40u64;
+        assert_eq!(run_word_wait(&word, 40, 7, 640), (0, 2, 40));
     }
 
     /// `monitorx; mwaitx; ret` in a page of its own: each is replaced at its first fault,
