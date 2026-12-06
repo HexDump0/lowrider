@@ -249,6 +249,21 @@ impl Host {
         (min..=max).contains(&32)
     }
 
+    /// Whether the adapter runs mesh shaders (`MeshShaderTier` above 0).
+    pub fn mesh_shaders(&self) -> bool {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        // SAFETY: a feature structure of the requested type and size.
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .is_ok()
+            && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+    }
+
     /// The adapter's narrowest and widest waves (`WaveLaneCountMin`, `Max`); 0s if not told.
     pub fn wave_lanes(&self) -> (u32, u32) {
         let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -410,6 +425,44 @@ impl Host {
     ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
         let root = self.root_signature_for(&[(cs, D3D12_SHADER_VISIBILITY_ALL)])?;
         let pso = self.compute_pipeline_with(&root, &cs.dxil)?;
+        Ok((root, pso))
+    }
+
+    /// The compute half of an emulated mesh program ([`super::MeshEmulation`]):
+    /// user data is root parameter 0; its constants `b0` and its output and
+    /// counters `u0` and `u1` in [`super::MESH_EMU_SPACE`] follow the root
+    /// views.
+    pub fn emulated_mesh_compute_pipeline(
+        &self,
+        ms: &HostShader,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let uav = |register| D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: register,
+                    RegisterSpace: super::MESH_EMU_SPACE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let constants = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: super::MESH_EMU_SPACE,
+                    Num32BitValues: 4,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let root = self.root_signature_with(
+            &[(ms, D3D12_SHADER_VISIBILITY_ALL)],
+            &[constants, uav(0), uav(1)],
+        )?;
+        let pso = self.compute_pipeline_with(&root, &ms.dxil)?;
         Ok((root, pso))
     }
 

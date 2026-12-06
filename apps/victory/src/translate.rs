@@ -287,6 +287,22 @@ pub fn run(
         if let Some(name) = host.adapter_name() {
             println!("pipeline adapter: {name}");
         }
+        // As the game does: a host whose narrowest wave is 64 (GCN, such as
+        // Polaris) runs console wave32 programs two to a wave, and cannot make
+        // a pipeline that declares WaveSize(32).
+        let (min, _) = host.wave_lanes();
+        if min != 0 {
+            victory_shader::emit::set_host_min_wave(min);
+        }
+        // Also as the game does (`VICTORY_MESH_EMULATE`): mesh programs as
+        // compute programs on a card without mesh shaders, whose pipelines
+        // are then their compute halves ([`check`]).
+        let emulate = match std::env::var("VICTORY_MESH_EMULATE").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => !host.mesh_shaders(),
+        };
+        victory_shader::emit::set_emulate_mesh(emulate);
         host.translation_caps()
     } else {
         None
@@ -823,6 +839,10 @@ fn check(
         let made = match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
+            // An emulated mesh program: its compute half (`dxil`).
+            HwStage::Ms if shader.mesh_emulation.is_some() => {
+                h.emulated_mesh_compute_pipeline(&shader).map(drop)
+            }
             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
         };
