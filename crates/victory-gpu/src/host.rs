@@ -1221,6 +1221,9 @@ pub(crate) struct HostList {
     /// ([`HostList::twin_use`]): the pass is recorded before that draw or
     /// dispatch ([`HostList::planes_now`]).
     plane_late: Mutex<Vec<LatePlane>>,
+    /// The emulated mesh argument slots the list has taken
+    /// ([`HostList::mesh_slot`]): primitives a group, next slot, end.
+    mesh_slots: Mutex<Vec<(u32, u32, u32)>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -3838,6 +3841,99 @@ pub(crate) struct MeshEmuBuffers {
     /// Draw arguments `{3 * p, 0, 0, 0}` for `p` primitives a group, at
     /// `16 * (p - 1)`, `p` up to 256: copied over `meta` before each use.
     pub(crate) templates: ID3D12Resource,
+    /// With precise mesh barriers ([`mesh_precise`]): [`MESH_RING_SLOTS`]
+    /// draw-argument slots of 16 bytes, one for each indirect execution, set
+    /// by [`MESH_RESET`] in chunks of [`MESH_CHUNK`] that a list takes for
+    /// itself ([`HostList::mesh_slot`]).
+    pub(crate) ring: Option<(ID3D12Resource, u64)>,
+}
+
+/// Slots of [`MeshEmuBuffers::ring`] (4 MiB): a chunk comes round again
+/// after 4,096 chunks taken, many frames after the list that last had it ran.
+pub(crate) const MESH_RING_SLOTS: u32 = 1 << 18;
+/// Slots a list takes from the ring at a time, for one primitive count.
+pub(crate) const MESH_CHUNK: u32 = 64;
+static MESH_CHUNKS_TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets `count` draw-argument slots from `first` to `{value, 0, 0, 0}`.
+const MESH_RESET: &str = r#"
+#define RS "UAV(u0), RootConstants(num32BitConstants=3,b0)"
+RWByteAddressBuffer slots:register(u0);
+cbuffer Params:register(b0){uint first;uint count;uint value;};
+[RootSignature(RS)]
+[numthreads(64,1,1)]
+void main(uint tid:SV_DispatchThreadID){
+ if(tid>=count)return;
+ slots.Store4(16*(first+tid),uint4(value,0,0,0));
+}
+"#;
+
+pub(crate) struct MeshReset(pub(crate) ID3D12RootSignature, pub(crate) ID3D12PipelineState);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for MeshReset {}
+// SAFETY: as above.
+unsafe impl Sync for MeshReset {}
+
+/// The kernel that sets ring slots ([`MESH_RESET`]), made at the first use.
+pub(crate) fn mesh_reset() -> Option<&'static MeshReset> {
+    static K: OnceLock<Option<MeshReset>> = OnceLock::new();
+    K.get_or_init(|| {
+        let h = host()?;
+        let bytes = match compile(MESH_RESET, windows::core::s!("main"), windows::core::s!("cs_5_1")) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(%e, "emulated mesh slot reset kernel did not compile");
+                return None;
+            }
+        };
+        // SAFETY: the blob's own bytes; the root signature is inside it.
+        unsafe {
+            let root: ID3D12RootSignature = h.device.CreateRootSignature(0, &bytes).ok()?;
+            let pso = h
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })
+                .ok()?;
+            Some(MeshReset(root, pso))
+        }
+    })
+    .as_ref()
+}
+
+/// Whether emulated mesh draws are ordered by enhanced barriers that name
+/// only what they wait for (`VICTORY_MESH_PRECISE`, on by default; `=0` for
+/// the legacy transitions).
+///
+/// Why: a legacy transition of the output buffer from unordered access
+/// takes every shader stage as its source in vkd3d-proton, the pixel stage
+/// included, and the copy of the draw arguments before an indirect execution
+/// is a copy-stage source: RADV waits for all pixel work before either
+/// (`radv_stage_flush`, `AC_BARRIER_SYNC_PS`). Run 3 (RX 580): ~2,000 to
+/// 3,000 emulated executions a frame, each draining the card twice, ~72 ms of
+/// GPU time a frame. Precise: the compute half waits for the vertex shading
+/// that read the output before (`AC_BARRIER_SYNC_VS`), the draw for the
+/// compute half (`AC_BARRIER_SYNC_CS`), pixel work never; the arguments come
+/// from a ring of slots a list resets with a kernel of ours, a chunk at a
+/// time, instead of a copy before each execution.
+pub(crate) fn mesh_precise() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_MESH_PRECISE").is_none_or(|v| v != "0");
+        let on = asked
+            && crate::waits::precise()
+            && mesh_reset().is_some()
+            && host()
+                .and_then(|h| h.mesh_emu_buffers())
+                .is_some_and(|b| b.ring.is_some());
+        tracing::info!(asked, on, "precise barriers for emulated mesh draws (VICTORY_MESH_PRECISE)");
+        on
+    })
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -3877,6 +3973,15 @@ impl Host {
                     unsafe { (out.GetGPUVirtualAddress(), meta.GetGPUVirtualAddress()) };
                 crate::host::name(&out, || "emulated mesh output".into());
                 crate::host::name(&meta, || "emulated mesh arguments".into());
+                let ring = (std::env::var_os("VICTORY_MESH_PRECISE").is_none_or(|v| v != "0"))
+                    .then(|| self.uav_buffer(16 * u64::from(MESH_RING_SLOTS)))
+                    .flatten()
+                    .map(|r| {
+                        crate::host::name(&r, || "emulated mesh argument ring".into());
+                        // SAFETY: a live buffer.
+                        let gpu = unsafe { r.GetGPUVirtualAddress() };
+                        (r, gpu)
+                    });
                 tracing::info!(mb, "emulated mesh output buffer (VICTORY_MESH_SLOT_MB)");
                 Some(MeshEmuBuffers {
                     out,
@@ -3885,6 +3990,7 @@ impl Host {
                     meta,
                     meta_gpu,
                     templates,
+                    ring,
                 })
             })
             .as_ref()
@@ -4048,6 +4154,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 plane_late: Mutex::default(),
+                mesh_slots: Mutex::default(),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -5225,6 +5332,10 @@ impl HostList {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.mesh_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.plane_late
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6042,6 +6153,26 @@ impl HostList {
             deferred.refresh(shadow, start as usize, len as usize);
         }
         deferred.address_copies = Some(copies.len());
+    }
+
+    /// A slot of [`MeshEmuBuffers::ring`] for one indirect execution of an
+    /// emulated mesh program of `primitives` a group, and the first slot of
+    /// a chunk the list takes for it now, which it must reset first.
+    pub(crate) fn mesh_slot(&self, primitives: u32) -> (u32, Option<u32>) {
+        let mut slots = self.mesh_slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = slots.iter_mut().find(|e| e.0 == primitives)
+            && e.1 < e.2
+        {
+            e.1 += 1;
+            return (e.1 - 1, None);
+        }
+        let chunks = MESH_RING_SLOTS / MESH_CHUNK;
+        let first = (MESH_CHUNKS_TAKEN.fetch_add(1, Ordering::Relaxed) % chunks) * MESH_CHUNK;
+        match slots.iter_mut().find(|e| e.0 == primitives) {
+            Some(e) => *e = (primitives, first + 1, first + MESH_CHUNK),
+            None => slots.push((primitives, first + 1, first + MESH_CHUNK)),
+        }
+        (first, Some(first))
     }
 
     pub(crate) fn write_page_target(&self) -> u64 {

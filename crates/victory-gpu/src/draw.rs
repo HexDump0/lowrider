@@ -5265,10 +5265,16 @@ impl State {
             once!(x, "a mesh dispatch of more groups than the host takes: cut");
         }
         let x = x.min(65_535);
+        let precise = crate::host::mesh_precise().then(|| list.list.precise()).flatten().cloned();
         let l = &list.list;
         let mut done = 0;
         while done < x {
             let chunk = (x - done).min(capacity);
+            if let Some(l7) = &precise {
+                // The vertex shading that read the output before, done.
+                // SAFETY: an open list; the buffer lives as long as the process.
+                unsafe { mesh_barrier(l7, &[(&bufs.out, OUT_READ, OUT_WRITE)]) };
+            }
             if !self.bind_emulated(list, emu) {
                 return false;
             }
@@ -5280,11 +5286,14 @@ impl State {
                 l.SetComputeRootUnorderedAccessView(emu.out_param, bufs.out_gpu);
                 l.SetComputeRootUnorderedAccessView(emu.meta_param, bufs.meta_gpu);
                 l.Dispatch(chunk, 1, 1);
-                l.ResourceBarrier(&[crate::host::transition(
-                    &bufs.out,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                )]);
+                match &precise {
+                    Some(l7) => mesh_barrier(l7, &[(&bufs.out, OUT_WRITE, OUT_READ)]),
+                    None => l.ResourceBarrier(&[crate::host::transition(
+                        &bufs.out,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]),
+                }
             }
             let drawn = self.prepare_for(list, false, true);
             if drawn {
@@ -5296,12 +5305,14 @@ impl State {
                 }
             }
             // SAFETY: an open list; the output back to unordered access.
-            unsafe {
-                l.ResourceBarrier(&[crate::host::transition(
-                    &bufs.out,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                )]);
+            if precise.is_none() {
+                unsafe {
+                    l.ResourceBarrier(&[crate::host::transition(
+                        &bufs.out,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                }
             }
             if self.topology_set {
                 self.set_topology(list, self.topology);
@@ -5350,8 +5361,23 @@ impl State {
         else {
             return false;
         };
-        let l = &list.list;
         let primitives = emu.max_primitives.clamp(1, 256);
+        if crate::host::mesh_precise()
+            && let Some(l7) = list.list.precise().cloned()
+            && let Some((ring, ring_gpu)) = bufs.ring.as_ref()
+            && let Some(reset) = crate::host::mesh_reset()
+        {
+            return self.indirect_emulated_mesh_precise(
+                list,
+                p,
+                emu,
+                (bufs, ring, *ring_gpu, reset, &l7),
+                (bounded, at),
+                (dispatch, draw, max, primitives, capacity),
+                count,
+            );
+        }
+        let l = &list.list;
         // SAFETY: an open list; `meta` is in the copy state between uses.
         unsafe {
             l.CopyBufferRegion(&bufs.meta, 0, &bufs.templates, 16 * u64::from(primitives - 1), 16);
@@ -5418,6 +5444,104 @@ impl State {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ),
             ]);
+        }
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        if drawn {
+            self.drew(list, Some(&emu.cs));
+            self.drew(list, Some(p));
+        }
+        drawn
+    }
+
+    /// [`Self::indirect_emulated_mesh`] with enhanced barriers
+    /// ([`crate::host::mesh_precise`]): the draw arguments in a slot of the
+    /// ring of the list's own, reset by a kernel of ours when the list takes
+    /// a chunk of them; the compute half waits for the vertex shading that
+    /// read the output before, the draw for the compute half, nothing for
+    /// pixel work.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn indirect_emulated_mesh_precise(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emu: &EmulatedMesh,
+        (bufs, ring, ring_gpu, reset, l7): (
+            &crate::host::MeshEmuBuffers,
+            &ID3D12Resource,
+            u64,
+            &crate::host::MeshReset,
+            &ID3D12GraphicsCommandList7,
+        ),
+        (bounded, at): (&ID3D12Resource, u64),
+        (dispatch, draw, max, primitives, capacity): (
+            ID3D12CommandSignature,
+            ID3D12CommandSignature,
+            u32,
+            u32,
+            u32,
+        ),
+        count: Option<(&ID3D12Resource, u64)>,
+    ) -> bool {
+        let (slot, fresh) = list.mesh_slot(primitives);
+        let l = &list.list;
+        if let Some(first) = fresh {
+            let ctrl = [first, crate::host::MESH_CHUNK, 3 * primitives];
+            // SAFETY: an open list; our kernel's root signature and pipeline
+            // live as long as the process.
+            unsafe {
+                l.SetComputeRootSignature(&reset.0);
+                l.SetPipelineState(&reset.1);
+                l.SetComputeRootUnorderedAccessView(0, ring_gpu);
+                l.SetComputeRoot32BitConstants(1, 3, ctrl.as_ptr().cast(), 0);
+                l.Dispatch(crate::host::MESH_CHUNK.div_ceil(64), 1, 1);
+            }
+            // What the title's binds assumed is the host list's no more.
+            self.host_roots[1] = 0;
+            self.host_pipeline = 0;
+        }
+        let slot_gpu = ring_gpu + 16 * u64::from(slot);
+        // The output's readers before done; the slots set, if just now.
+        // SAFETY: an open list; live buffers.
+        unsafe {
+            if fresh.is_some() {
+                mesh_barrier(l7, &[(&bufs.out, OUT_READ, OUT_WRITE), (ring, OUT_WRITE, OUT_WRITE)]);
+            } else {
+                mesh_barrier(l7, &[(&bufs.out, OUT_READ, OUT_WRITE)]);
+            }
+        }
+        let mut drawn = self.bind_emulated(list, emu);
+        if drawn {
+            let ctrl = [0, capacity, 1, 0];
+            // SAFETY: an open list with the compute half bound; the clamped
+            // records and the count are kept by the list.
+            unsafe {
+                l.SetComputeRoot32BitConstants(emu.ctrl_param, 4, ctrl.as_ptr().cast(), 0);
+                l.SetComputeRootUnorderedAccessView(emu.out_param, bufs.out_gpu);
+                l.SetComputeRootUnorderedAccessView(emu.meta_param, slot_gpu);
+                l.ExecuteIndirect(
+                    &dispatch,
+                    max,
+                    bounded,
+                    at,
+                    count.map(|(b, _)| b),
+                    count.map_or(0, |(_, at)| at),
+                );
+            }
+        }
+        // SAFETY: an open list; live buffers.
+        unsafe {
+            mesh_barrier(l7, &[(&bufs.out, OUT_WRITE, OUT_READ), (ring, OUT_WRITE, ARGS_READ)]);
+        }
+        drawn = drawn && self.prepare_for(list, false, true);
+        if drawn {
+            // SAFETY: an open list with the draw half bound.
+            unsafe {
+                l.SetGraphicsRootShaderResourceView(emu.vs_param, bufs.out_gpu);
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                l.ExecuteIndirect(&draw, 1, ring, 16 * u64::from(slot), None, 0);
+            }
         }
         if self.topology_set {
             self.set_topology(list, self.topology);
@@ -6750,4 +6874,44 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+/// Sync and access of a buffer use, for [`mesh_barrier`].
+type Use = (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS);
+/// The compute half's writes (and the slot reset's).
+const OUT_WRITE: Use = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+/// The pass-through vertex shader's reads.
+const OUT_READ: Use = (D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+/// The indirect draw's argument read.
+const ARGS_READ: Use = (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
+
+/// One enhanced barrier call of whole-buffer barriers, each buffer from one
+/// use to another.
+///
+/// # Safety
+/// An open list; live buffers.
+unsafe fn mesh_barrier(l7: &ID3D12GraphicsCommandList7, buffers: &[(&ID3D12Resource, Use, Use)]) {
+    let barriers: Vec<D3D12_BUFFER_BARRIER> = buffers
+        .iter()
+        .map(|&(b, before, after)| D3D12_BUFFER_BARRIER {
+            SyncBefore: before.0,
+            SyncAfter: after.0,
+            AccessBefore: before.1,
+            AccessAfter: after.1,
+            // SAFETY: a borrowed pointer the call does not release.
+            pResource: unsafe { std::mem::transmute_copy(b) },
+            Offset: 0,
+            Size: u64::MAX,
+        })
+        .collect();
+    // SAFETY: the caller's.
+    unsafe {
+        l7.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: barriers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: barriers.as_ptr(),
+            },
+        }]);
+    }
 }
