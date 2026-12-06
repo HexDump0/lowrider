@@ -570,6 +570,89 @@ pub(crate) struct State {
     index_stamp: u32,
     vertex_set: Option<(u32, u32)>,
     index_set: Option<u32>,
+    /// Draw halves of indirect emulated mesh executions whose compute
+    /// halves are recorded ([`crate::host::mesh_batch`]).
+    mesh_run: Vec<HeldMesh>,
+    /// Bytes of the output the run's regions take.
+    mesh_run_end: u64,
+    /// The groups probe of this recording ([`GroupsProbe`]).
+    #[cfg(feature = "diagnostics")]
+    groups: Option<GroupsProbe>,
+}
+
+/// `VICTORY_MESH_GROUPS=1` (diagnostics builds): every 40th frame, the
+/// group count each indirect emulated mesh execution ended with is copied
+/// from its argument slot to a read-back buffer of the list's, with the
+/// group slots it could take, and tallied when the list has run
+/// ([`note_groups`]): whether the output's regions
+/// (`crate::host::mesh_batch`) hold an execution's groups.
+#[cfg(feature = "diagnostics")]
+struct GroupsProbe {
+    epoch: u64,
+    back: ID3D12Resource,
+    /// Per sample: the slots it could take, and those of all of the output.
+    caps: std::sync::Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+}
+
+#[cfg(feature = "diagnostics")]
+const GROUPS_SAMPLES: usize = 4096;
+
+#[cfg(feature = "diagnostics")]
+fn groups_probe_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_GROUPS").is_some_and(|v| v != "0"))
+        && crate::frame::current() % 40 == 0
+}
+
+/// Tallies sampled group counts ([`GroupsProbe`]); logs every 2,000.
+#[cfg(feature = "diagnostics")]
+fn note_groups(samples: &[(u32, u32, u32)]) {
+    // n, groups, max, at their cap, over 1/2, 1/4, 1/8, 1/16 of the output's.
+    static T: std::sync::Mutex<[u64; 8]> = std::sync::Mutex::new([0; 8]);
+    let mut t = T.lock().unwrap_or_else(|e| e.into_inner());
+    let before = t[0];
+    for &(groups, cap, full) in samples {
+        t[0] += 1;
+        t[1] += u64::from(groups);
+        t[2] = t[2].max(u64::from(groups));
+        t[3] += u64::from(groups >= cap);
+        for (i, k) in [2u32, 4, 8, 16].into_iter().enumerate() {
+            t[4 + i] += u64::from(groups > full / k);
+        }
+    }
+    if t[0] / 2000 != before / 2000 {
+        tracing::info!(
+            samples = t[0],
+            mean = format_args!("{:.1}", t[1] as f64 / t[0].max(1) as f64),
+            max = t[2],
+            at_cap = t[3],
+            over_half = t[4],
+            over_quarter = t[5],
+            over_eighth = t[6],
+            over_sixteenth = t[7],
+            "emulated mesh groups per indirect execution (VICTORY_MESH_GROUPS)"
+        );
+    }
+}
+
+/// The draw half of an indirect emulated mesh execution, held
+/// ([`State::flush_mesh`]): the title's pipeline and graphics root arguments
+/// at its execution, and where its compute half wrote.
+struct HeldMesh {
+    pipeline: usize,
+    graphics: Vec<Root>,
+    /// Its region of the output (GPU address), group slots there, and where
+    /// in it the indices begin.
+    out_gpu: u64,
+    capacity: u32,
+    index_base: u32,
+    /// Its draw arguments' slot in the ring (bytes).
+    slot_at: u64,
+    /// The stencil reference set at its execution.
+    stencil: Option<u32>,
+    /// Group slots of all of the output, for the groups probe.
+    #[cfg(feature = "diagnostics")]
+    full_capacity: u32,
 }
 
 impl Drop for State {
@@ -989,6 +1072,49 @@ pub(crate) static HEAP_TEXTURES_OVERDUE_PEAK: AtomicU64 = AtomicU64::new(0);
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Runs of held emulated mesh draws ([`State::flush_mesh`]): how many, how
+/// many draws, and how many ended full; logged every 8,192 runs, with (in a
+/// diagnostics build) the lines whose calls ended the most runs.
+fn note_mesh_run(draws: usize, why: u32) {
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    static DRAWS: AtomicU64 = AtomicU64::new(0);
+    static FULL: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "diagnostics")]
+    static WHY: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+    let runs = RUNS.fetch_add(1, Ordering::Relaxed) + 1;
+    let all = DRAWS.fetch_add(draws as u64, Ordering::Relaxed) + draws as u64;
+    let full = FULL.fetch_add(u64::from(why == 0), Ordering::Relaxed) + u64::from(why == 0);
+    #[cfg(feature = "diagnostics")]
+    let top = {
+        let mut why_runs = WHY.lock().unwrap_or_else(|e| e.into_inner());
+        match why_runs.iter_mut().find(|e| e.0 == why) {
+            Some(e) => e.1 += 1,
+            None => why_runs.push((why, 1)),
+        }
+        if runs % 8192 == 0 {
+            let mut top = why_runs.clone();
+            top.sort_by_key(|e| std::cmp::Reverse(e.1));
+            top.truncate(8);
+            why_runs.clear();
+            format!("{top:?}")
+        } else {
+            String::new()
+        }
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let top = "";
+    if runs % 8192 == 0 {
+        tracing::info!(
+            runs,
+            draws = all,
+            mean = format_args!("{:.2}", all as f64 / runs as f64),
+            full,
+            ended_by = %top,
+            "batched emulated mesh draws (VICTORY_MESH_BATCH)"
+        );
+    }
+}
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -5579,6 +5705,29 @@ impl State {
         }
         let slot_at = crate::host::MESH_SLOT_BYTES * u64::from(slot);
         let slot_gpu = ring_gpu + slot_at;
+        // Batched: the compute half into a region of its own now, the draw
+        // half held (`crate::host::mesh_batch`).
+        let batch = crate::host::mesh_batch();
+        let region = (u64::from(crate::host::mesh_batch_groups()) * emu.slot_bytes())
+            .next_multiple_of(256);
+        if batch > 0 && region <= bufs.out_size {
+            if self.mesh_run_end + region > bufs.out_size {
+                self.flush_mesh(list, 1);
+            }
+            return self.held_emulated_mesh(
+                list,
+                emu,
+                (bufs, ring, l7),
+                (bounded, at),
+                (dispatch, max, batch),
+                (region, emu.capacity(region), slot_at, slot_gpu, fresh.is_some()),
+                count,
+            );
+        }
+        // This one writes all of the output.
+        if list.mesh_held() {
+            self.flush_mesh(list, line!());
+        }
         // The output's readers before done; the slots set, if just now.
         // SAFETY: an open list; live buffers.
         unsafe {
@@ -5631,6 +5780,8 @@ impl State {
                 }
             }
         }
+        #[cfg(feature = "diagnostics")]
+        self.probe_groups(list, (l7, ring), &[(slot_at, capacity, capacity)]);
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -5641,6 +5792,247 @@ impl State {
             self.drew(list, Some(p));
         }
         drawn
+    }
+
+    /// [`Self::indirect_emulated_mesh_precise`] batched
+    /// ([`crate::host::mesh_batch`]): the compute half writes the run's next
+    /// region of the output, `region` bytes after the run's last one;
+    /// the draw half is held in [`Self::mesh_run`] for [`Self::flush_mesh`].
+    /// The first of a run waits for the vertex shading that read the output
+    /// before; one whose list just took new argument slots, for their reset.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn held_emulated_mesh(
+        &mut self,
+        list: &HostList,
+        emu: &EmulatedMesh,
+        (bufs, ring, l7): (
+            &crate::host::MeshEmuBuffers,
+            &ID3D12Resource,
+            &ID3D12GraphicsCommandList7,
+        ),
+        (bounded, at): (&ID3D12Resource, u64),
+        (dispatch, max, batch): (ID3D12CommandSignature, u32, u32),
+        (region, capacity, slot_at, slot_gpu, fresh): (u64, u32, u64, u64, bool),
+        count: Option<(&ID3D12Resource, u64)>,
+    ) -> bool {
+        let first = self.mesh_run.is_empty();
+        // SAFETY: an open list; live buffers.
+        unsafe {
+            match (first, fresh) {
+                (true, true) => mesh_barrier(
+                    l7,
+                    &[(&bufs.out, OUT_READ, OUT_WRITE), (ring, OUT_WRITE, OUT_WRITE)],
+                ),
+                (true, false) => mesh_barrier(l7, &[(&bufs.out, OUT_READ, OUT_WRITE)]),
+                (false, true) => mesh_barrier(l7, &[(ring, OUT_WRITE, OUT_WRITE)]),
+                (false, false) => {}
+            }
+        }
+        if !self.bind_emulated(list, emu) {
+            return false;
+        }
+        let out_gpu = bufs.out_gpu + self.mesh_run_end;
+        self.mesh_run_end += region;
+        let index_base = emu.index_base(region);
+        let ctrl = [0, capacity, 1, index_base];
+        let l = &list.list;
+        // SAFETY: an open list with the compute half bound; the clamped
+        // records and the count are kept by the list.
+        unsafe {
+            l.SetComputeRoot32BitConstants(emu.ctrl_param, 4, ctrl.as_ptr().cast(), 0);
+            l.SetComputeRootUnorderedAccessView(emu.out_param, out_gpu);
+            l.SetComputeRootUnorderedAccessView(emu.meta_param, slot_gpu);
+            l.ExecuteIndirect(
+                &dispatch,
+                max,
+                bounded,
+                at,
+                count.map(|(b, _)| b),
+                count.map_or(0, |(_, at)| at),
+            );
+        }
+        self.drew(list, Some(&emu.cs));
+        self.mesh_run.push(HeldMesh {
+            pipeline: self.pipeline,
+            graphics: self.graphics.clone(),
+            out_gpu,
+            capacity,
+            index_base,
+            slot_at,
+            stencil: self.stencil,
+            #[cfg(feature = "diagnostics")]
+            full_capacity: emu.capacity(bufs.out_size),
+        });
+        list.set_mesh_held(true);
+        if self.mesh_run.len() as u32 >= batch {
+            self.flush_mesh(list, 0);
+        }
+        true
+    }
+
+    /// Copies the group count of the argument slot at `slot_at` for the
+    /// groups probe ([`GroupsProbe`]); the ring is read as arguments before.
+    #[cfg(feature = "diagnostics")]
+    fn probe_groups(
+        &mut self,
+        list: &HostList,
+        (l7, ring): (&ID3D12GraphicsCommandList7, &ID3D12Resource),
+        samples: &[(u64, u32, u32)],
+    ) {
+        if samples.is_empty() || !groups_probe_on() {
+            return;
+        }
+        if self.groups.as_ref().is_none_or(|g| g.epoch != list.epoch()) {
+            let Some(back) = crate::host::host()
+                .and_then(|h| h.read_back_buffer(16 * GROUPS_SAMPLES as u64))
+            else {
+                return;
+            };
+            let caps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (b, c) = (back.clone(), caps.clone());
+            list.after_gpu(move || {
+                let caps = c.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut data = std::ptr::null_mut();
+                // SAFETY: a read-back buffer of ours the list has written.
+                unsafe {
+                    if b.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+                        let words = std::slice::from_raw_parts(data.cast::<u32>(), 4 * caps.len());
+                        let got: Vec<(u32, u32, u32)> = caps
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &(cap, full))| (words[4 * i + 1], cap, full))
+                            .collect();
+                        b.Unmap(0, None);
+                        note_groups(&got);
+                    }
+                }
+            });
+            self.groups = Some(GroupsProbe {
+                epoch: list.epoch(),
+                back,
+                caps,
+            });
+        }
+        let Some(g) = &self.groups else { return };
+        let mut caps = g.caps.lock().unwrap_or_else(|e| e.into_inner());
+        if caps.len() + samples.len() > GROUPS_SAMPLES {
+            return;
+        }
+        const COPY_READ: Use = (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+        // SAFETY: an open list; live buffers.
+        unsafe {
+            mesh_barrier(l7, &[(ring, ARGS_READ, COPY_READ)]);
+            for &(slot_at, cap, full) in samples {
+                list.list
+                    .CopyBufferRegion(&g.back, 16 * caps.len() as u64, ring, slot_at, 16);
+                caps.push((cap, full));
+            }
+        }
+    }
+
+    /// Records the held draw halves of emulated mesh executions
+    /// ([`Self::held_emulated_mesh`]) after one wait for their compute
+    /// halves, each with the pipeline and graphics root arguments the title
+    /// had set at its execution. `why`: what ended the run (a line of
+    /// `list.rs` or of this file; 0 a full run), for the log.
+    pub(crate) fn flush_mesh(&mut self, list: &HostList, why: u32) {
+        const DRAW: u32 = 0;
+        const DRAW_INDEXED: u32 = 1;
+        list.set_mesh_held(false);
+        self.mesh_run_end = 0;
+        if self.mesh_run.is_empty() {
+            return;
+        }
+        let run = std::mem::take(&mut self.mesh_run);
+        note_mesh_run(run.len(), why);
+        let parts = crate::host::host()
+            .and_then(|h| h.mesh_emu_buffers())
+            .and_then(|b| Some((b, &b.ring.as_ref()?.0)))
+            .zip(list.list.precise().cloned())
+            .zip(host_signature(DRAW, 16).zip(host_signature(DRAW_INDEXED, 20)));
+        let Some((((bufs, ring), l7), (draw, indexed))) = parts else {
+            DROPPED.fetch_add(run.len() as u64, Ordering::Relaxed);
+            return;
+        };
+        #[cfg(feature = "diagnostics")]
+        let _sample = crate::host::rtstamps::sample(|| &list.list, "game: mesh batch draws");
+        // SAFETY: an open list; live buffers.
+        unsafe {
+            mesh_barrier(&l7, &[(&bufs.out, OUT_WRITE, OUT_READ), (ring, OUT_WRITE, ARGS_READ)]);
+        }
+        #[cfg(feature = "diagnostics")]
+        let samples: Vec<(u64, u32, u32)> = run
+            .iter()
+            .map(|h| (h.slot_at, h.capacity, h.full_capacity))
+            .collect();
+        let pipeline = self.pipeline;
+        let graphics = std::mem::take(&mut self.graphics);
+        // What the host list has now: the title's last.
+        let stencil = self.stencil;
+        let mut host_stencil = stencil;
+        for held in run {
+            self.pipeline = held.pipeline;
+            self.graphics = held.graphics;
+            if let Some(reference) = held.stencil
+                && host_stencil != held.stencil
+            {
+                crate::draw::stencil_ref(list, reference);
+                host_stencil = held.stencil;
+            }
+            let p = self.draw_pipeline();
+            let emu = p.and_then(|p| p.mesh_emu.as_deref());
+            let drawn = match (p, emu) {
+                (Some(p), Some(emu)) if self.prepare_for(list, false, true) => {
+                    let l = &list.list;
+                    // SAFETY: an open list with the draw half bound; the ring
+                    // and the output live as long as the process.
+                    unsafe {
+                        l.SetGraphicsRootShaderResourceView(emu.vs_param, held.out_gpu);
+                        l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                        if emu.indexed {
+                            self.emulated_indices(
+                                list,
+                                emu,
+                                held.out_gpu + u64::from(held.index_base),
+                                held.capacity,
+                            );
+                            l.ExecuteIndirect(
+                                &indexed,
+                                1,
+                                ring,
+                                held.slot_at + crate::host::MESH_INDEXED_ARGS,
+                                None,
+                                0,
+                            );
+                        } else {
+                            l.ExecuteIndirect(&draw, 1, ring, held.slot_at, None, 0);
+                        }
+                    }
+                    self.drew(list, Some(p));
+                    true
+                }
+                _ => false,
+            };
+            if !drawn {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+        }
+        self.pipeline = pipeline;
+        self.graphics = graphics;
+        if let Some(reference) = stencil
+            && host_stencil != stencil
+        {
+            crate::draw::stencil_ref(list, reference);
+        }
+        #[cfg(feature = "diagnostics")]
+        self.probe_groups(list, (&l7, ring), &samples);
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        // The draws read the output: the next direct draw waits for them.
+        list.mesh_ring_restart();
     }
 
     /// Binds the index region of the emulated mesh output, `groups` group
@@ -6117,6 +6509,11 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        // Only another emulated mesh execution joins held draws
+        // (`indirect_emulated_mesh_precise`).
+        if kind != MESH && list.mesh_held() {
+            self.flush_mesh(list, line!());
+        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -6335,6 +6732,9 @@ impl State {
                 why("emulated mesh not drawn");
             }
             return ran;
+        }
+        if list.mesh_held() {
+            self.flush_mesh(list, line!());
         }
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),

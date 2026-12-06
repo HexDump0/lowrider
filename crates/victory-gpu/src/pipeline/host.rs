@@ -698,7 +698,7 @@ pub(crate) struct EmulatedMesh {
 
 impl EmulatedMesh {
     /// Bytes of a group slot with its indices (`MeshEmulation`).
-    fn slot_bytes(&self) -> u64 {
+    pub(crate) fn slot_bytes(&self) -> u64 {
         u64::from(self.group_stride_bytes.max(1)) + 12 * u64::from(self.max_primitives)
     }
 

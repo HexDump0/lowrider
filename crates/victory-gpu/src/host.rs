@@ -1326,6 +1326,10 @@ pub(crate) struct HostList {
     /// Direct emulated mesh draws since the list last waited for the
     /// vertex shading that read the output ([`mesh_ring`]).
     mesh_ring: std::sync::atomic::AtomicU32,
+    /// Whether the list's state holds draw halves of emulated mesh
+    /// executions not recorded yet ([`mesh_batch`]): the next call of the
+    /// title's that records anything else records them first.
+    mesh_held: std::sync::atomic::AtomicBool,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -4069,6 +4073,64 @@ pub(crate) fn mesh_ring() -> u32 {
     })
 }
 
+/// How many consecutive indirect emulated mesh executions share one pair of
+/// barriers (`VICTORY_MESH_BATCH`, 2 to 16; off by default; with
+/// [`mesh_precise`]): each execution's compute half writes a region of its
+/// own of the output ([`mesh_batch_groups`]), and their draw halves are held in the
+/// list's state ([`HostList::mesh_held`]) until the run is full or the title
+/// records anything but another such execution, a pipeline or root
+/// arguments. Then one barrier for all the compute halves, and the draws.
+///
+/// Why: each execution waited for the vertex shading before its compute half
+/// and for its compute half before its draw, and on GFX8 the command
+/// processor reads the draw's arguments past L2, so each draw also wrote L2
+/// back: ~4,000 to 5,000 executions a frame on an RX 580, ~78 ms of card time
+/// a frame in Jason's house (diag, `game: mesh indirect`), the card mostly
+/// waiting on small dispatches to drain. A run of `n` drains once.
+/// shortcut: an execution can take only its region's group slots; groups
+/// past them are not drawn, as past the whole output before.
+/// The stencil reference may change within a run (each held draw keeps its
+/// own).
+/// Group slots each execution of a batched run is sure of
+/// (`VICTORY_MESH_BATCH_GROUPS`, 256 to 65,536, 2,048 by default): its
+/// region of the output is that many of its program's slots, the regions
+/// one after another, and a run that does not fit another ends first.
+/// Benches in Jason's house (diag, `VICTORY_MESH_GROUPS`): 4.6 to 5.1 groups
+/// an execution on average; with equal eighths of a 96 MiB output one in
+/// 100,000 reached its region's 768 slots (its groups 16 KiB each); with
+/// 2,048 slots and 192 MiB, none in 86,000, the most 781.
+pub(crate) fn mesh_batch_groups() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_MESH_BATCH_GROUPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(2048, |n| n.clamp(256, 65_536))
+    })
+}
+
+/// Whether `VICTORY_MESH_BATCH` asks for runs (before [`mesh_batch`] can
+/// tell, which needs the output made).
+fn batch_asked() -> bool {
+    std::env::var("VICTORY_MESH_BATCH")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .is_some_and(|n| n >= 2)
+}
+
+pub(crate) fn mesh_batch() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        let asked = std::env::var("VICTORY_MESH_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let n = if batch_asked() && mesh_precise() { asked.min(16) } else { 0 };
+        tracing::info!(asked, n, "batched indirect emulated mesh draws (VICTORY_MESH_BATCH)");
+        n
+    })
+}
+
 /// Whether emulated mesh programs without outputs per primitive are drawn
 /// indexed (`VICTORY_MESH_INDEXED`, on by default; needs
 /// [`mesh_precise`]): the compute half writes three indices a primitive,
@@ -4094,17 +4156,19 @@ unsafe impl Sync for MeshEmuBuffers {}
 
 impl Host {
     /// The buffers of emulated mesh draws, made at the first. The output is
-    /// `VICTORY_MESH_SLOT_MB` (8 to 1024, 96 by default: a third of it the
-    /// groups' indices) MiB: it bounds the
+    /// `VICTORY_MESH_SLOT_MB` (8 to 1024, 96 by default, 192 with
+    /// `VICTORY_MESH_BATCH`: a third of it the groups' indices) MiB: it bounds the
     /// groups of one indirect execution (a direct dispatch is cut to fit).
     pub(crate) fn mesh_emu_buffers(&self) -> Option<&'static MeshEmuBuffers> {
         static BUFFERS: OnceLock<Option<MeshEmuBuffers>> = OnceLock::new();
         BUFFERS
             .get_or_init(|| {
+                // Batched runs ([`mesh_batch`]) pack regions of
+                // [`mesh_batch_groups`] slots: twice the room by default.
                 let mb = std::env::var("VICTORY_MESH_SLOT_MB")
                     .ok()
                     .and_then(|v| v.trim().parse::<u64>().ok())
-                    .map_or(96, |mb| mb.clamp(8, 1024));
+                    .map_or(if batch_asked() { 192 } else { 96 }, |mb| mb.clamp(8, 1024));
                 let out_size = mb << 20;
                 let out = self.uav_buffer(out_size)?;
                 let meta = self.uav_buffer(256)?;
@@ -4308,6 +4372,7 @@ impl Host {
                 plane_late: Mutex::default(),
                 mesh_slots: Mutex::default(),
                 mesh_ring: std::sync::atomic::AtomicU32::new(0),
+                mesh_held: std::sync::atomic::AtomicBool::new(false),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -6350,6 +6415,16 @@ impl HostList {
     /// all of the output, and at the list's start).
     pub(crate) fn mesh_ring_restart(&self) {
         self.mesh_ring.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether the list's state holds draw halves of emulated mesh
+    /// executions ([`mesh_batch`]).
+    pub(crate) fn mesh_held(&self) -> bool {
+        self.mesh_held.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_mesh_held(&self, held: bool) {
+        self.mesh_held.store(held, Ordering::Relaxed);
     }
 
     pub(crate) fn write_page_target(&self) -> u64 {
