@@ -8608,6 +8608,9 @@ impl Meter {
                     made[5] >> 20,
                 );
             }
+            if draws >= 1000.0 {
+                victory_core::bench::note_world();
+            }
             tracing::info!(
                 target: "stats",
                 fps = crate::two(fps),

@@ -1876,7 +1876,12 @@ mod host {
             // (`VICTORY_PAD_FOCUS=1`): avoids ghost inputs when unfocused
             // without triggering the title's controller-lost screen.
             if pad_needs_focus() && !focused() {
-                return Some(PadState::default());
+                // (a benchmark's or `VICTORY_AUTO_ENTER`'s A gets through without focus)
+                let mut idle = PadState::default();
+                if slot == 0 && victory_core::bench::presses_enter() {
+                    idle.buttons |= A;
+                }
+                return Some(idle);
             }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad

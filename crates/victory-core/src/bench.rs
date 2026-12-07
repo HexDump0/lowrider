@@ -46,16 +46,39 @@ pub fn set_first_run() {
     FIRST_RUN.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether a benchmark or a first run holds Enter down now.
+/// `VICTORY_AUTO_ENTER=1`: Enter (and the first pad's A) briefly once a second from the title's
+/// first look at the input until the world is drawn ([`note_world`]), for at most
+/// [`AUTO_ENTER_MOST_SECONDS`]: nobody has to be at the start screens, and the window need not
+/// have focus. Off unless set.
+fn auto_enter() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_AUTO_ENTER").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The longest [`auto_enter`] presses, in seconds (slow first loads included).
+const AUTO_ENTER_MOST_SECONDS: f64 = 900.0;
+
+static IN_WORLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The world is drawn (a frame line of 1,000 draws or more): [`auto_enter`] stops.
+pub fn note_world() {
+    if !IN_WORLD.swap(true, std::sync::atomic::Ordering::Relaxed) && auto_enter() {
+        eprintln!("VIctory: VICTORY_AUTO_ENTER: the world is drawn; no more Enter");
+    }
+}
+
+/// Whether a benchmark or a first run holds Enter down now (or [`auto_enter`]).
 pub fn presses_enter() -> bool {
     static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    (running() || FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed))
-        && enter_down(
-            SINCE
-                .get_or_init(std::time::Instant::now)
-                .elapsed()
-                .as_secs_f64(),
-        )
+    let seconds = SINCE
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64();
+    ((running() || FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed)) && enter_down(seconds))
+        || (auto_enter()
+            && !IN_WORLD.load(std::sync::atomic::Ordering::Relaxed)
+            && seconds < AUTO_ENTER_MOST_SECONDS
+            && seconds.fract() < 0.15)
 }
 
 /// A fixed route for benchmark runs (`VICTORY_BENCH_ROUTE`): the same
