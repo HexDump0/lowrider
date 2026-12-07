@@ -6354,7 +6354,7 @@ impl State {
             if let Some(p) = self.draw_pipeline() {
                 self.tiled(list, p, false, false, None);
             }
-            if count == 3 && instances == 1 && crate::framegen::ml_active() {
+            if count == 3 && instances == 1 && crate::framegen::wants_camera() {
                 self.record_framegen_camera(list);
             }
             unsafe {

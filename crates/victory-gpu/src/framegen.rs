@@ -435,6 +435,89 @@ pub(crate) fn ml_active() -> bool {
     ML_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// `VICTORY_FG_MOTION_GUARD=<degrees>,<metres>` (`1`: 6 degrees, 2.5 metres; off unless set):
+/// on the direct path, no frame is generated for a present whose real frame turned the camera
+/// more than `degrees` or moved it more than `metres` since the real frame before it, nor for
+/// the two after such a frame: the real frame is shown alone. At a low real frame rate (about 7
+/// a second on an RX 580) a car at 80 km/h moves 3 m between real frames, and what the
+/// generated frame fills in around and under it, and across a quick turn, is smeared: such
+/// moments then judder instead of smearing. Needs the velocity pass's camera ([`camera`]),
+/// captured for it as for ML frame generation; without one a frame is generated as before.
+pub(crate) fn motion_guard() -> Option<(f32, f32)> {
+    static ON: OnceLock<Option<(f32, f32)>> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_FG_MOTION_GUARD").ok()?;
+        let raw = raw.trim();
+        let guard = if raw == "1" {
+            Some((6.0, 2.5))
+        } else {
+            let (deg, m) = raw.split_once(',')?;
+            let (deg, m) = (deg.trim().parse::<f32>().ok()?, m.trim().parse::<f32>().ok()?);
+            (deg > 0.0 && m > 0.0 && deg.is_finite() && m.is_finite()).then_some((deg, m))
+        };
+        if let Some((deg, m)) = guard {
+            tracing::info!(
+                degrees = deg,
+                metres = m,
+                "FidelityFX frame generation: no generated frame across fast camera motion (VICTORY_FG_MOTION_GUARD)"
+            );
+        }
+        guard
+    })
+}
+
+/// Whether the velocity pass's camera is captured: ML frame generation, or the motion guard.
+pub(crate) fn wants_camera() -> bool {
+    ml_active() || (direct() && motion_guard().is_some())
+}
+
+/// Real frames left that the motion guard shows alone, and the camera of the last real frame.
+static GUARD: Mutex<(u32, Option<camera::Pose>)> = Mutex::new((0, None));
+static GUARDED: AtomicU64 = AtomicU64::new(0);
+static GUARD_NO_POSE: AtomicU64 = AtomicU64::new(0);
+
+/// [`motion_guard`]: whether the real frame of camera `pose` is shown without a generated frame.
+fn guard_holds(pose: Option<camera::Pose>, (deg, metres): (f32, f32)) -> bool {
+    const HOLD: u32 = 2;
+    let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let fast = match (pose, guard.1) {
+        (Some(now), Some(before)) => {
+            let d: f32 = (0..3).map(|i| now.forward[i] * before.forward[i]).sum();
+            let turned = d.clamp(-1.0, 1.0).acos().to_degrees();
+            let moved = (0..3)
+                .map(|i| (now.position[i] - before.position[i]).powi(2))
+                .sum::<f32>()
+                .sqrt();
+            turned > deg || moved > metres
+        }
+        (None, _) => {
+            let n = GUARD_NO_POSE.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() && n >= 64 {
+                tracing::warn!(n, "FidelityFX frame generation: the motion guard found no camera for a real frame; frames are generated without it");
+            }
+            false
+        }
+        _ => false,
+    };
+    guard.1 = pose;
+    let hold = if fast {
+        guard.0 = HOLD;
+        true
+    } else if guard.0 > 0 {
+        guard.0 -= 1;
+        true
+    } else {
+        false
+    };
+    if hold {
+        let n = GUARDED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(n, "FidelityFX frame generation: real frames shown alone across fast camera motion (VICTORY_FG_MOTION_GUARD)");
+        }
+    }
+    hold
+}
+
 /// Mode 4 continues for the run as mode 1 direct does, with the built-in 3.x generator.
 fn ml_unavailable(why: &str) {
     ML_ACTIVE.store(false, Ordering::Relaxed);
@@ -642,7 +725,7 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 pub(crate) fn record(list: &HostList, inputs: Inputs) {
     list.defer_host(move || {
         let mut submitted = inputs.clone();
-        if ml_active() {
+        if wants_camera() {
             submitted.pose = camera::take_matching(submitted.frame.render, submitted.frame.jitter);
         }
         let replaced = SUBMITTED
@@ -996,7 +1079,7 @@ impl Presentation {
         rect: [u32; 4],
         frame: u64,
     ) -> bool {
-        if ml_active() {
+        if wants_camera() {
             camera::clear();
         }
         let Some(input) = take_inputs().filter(|i| {
@@ -1028,6 +1111,15 @@ impl Presentation {
             return false;
         }
         if self.direct.is_some() && DIRECT_REFUSED.load(Ordering::Relaxed) {
+            return false;
+        }
+        // (`VICTORY_FG_MOTION_GUARD`: the real frame alone across fast camera motion; the next
+        // generated one starts anew, its frame number not following on)
+        if self.direct.is_some()
+            && !ml_active()
+            && let Some(guard) = motion_guard()
+            && guard_holds(input.pose, guard)
+        {
             return false;
         }
         if self.direct.is_some() && self.retry_after.is_some() {
