@@ -123,6 +123,20 @@ const LEG_LIMIT: Duration = Duration::from_secs(600);
 /// The longest the drive's start waits for the ground to stream in.
 const GROUND_WAIT: Duration = Duration::from_secs(60);
 
+/// How long the route waits for the ground at its start: [`GROUND_WAIT`], or
+/// `VICTORY_BENCH_GROUND_WAIT_S` seconds (slow cards and low presets stream
+/// the start's collision in later than a minute).
+fn ground_wait() -> Duration {
+    static WAIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        std::env::var("VICTORY_BENCH_GROUND_WAIT_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&s| s > 0)
+            .map_or(GROUND_WAIT, Duration::from_secs)
+    })
+}
+
 /// Whether a drive leg has run past its limit without reaching its goal.
 fn leg_stalled(taken: Duration, dist: f32) -> bool {
     dist >= REACHED_M && taken > LEG_LIMIT
@@ -903,10 +917,10 @@ impl Driver {
                         freeze(me, false)?;
                         Phase::FlySpawn(spawn_blista(x, y, z + 0.5, 0.0)?)
                     }
-                    None if since.elapsed() > GROUND_WAIT => {
+                    None if since.elapsed() > ground_wait() => {
                         return Err(RouteError::Failed(format!(
                             "the ground at the corner did not load in {} s",
-                            GROUND_WAIT.as_secs()
+                            ground_wait().as_secs()
                         )));
                     }
                     None => Phase::FlyGround(since),
@@ -942,10 +956,10 @@ impl Driver {
                         let heading = bench::heading((x, y), (nx, ny));
                         Phase::DriveSpawn(spawn_blista(x, y, z + 0.5, heading)?, z)
                     }
-                    None if since.elapsed() > GROUND_WAIT => {
+                    None if since.elapsed() > ground_wait() => {
                         return Err(RouteError::Failed(format!(
                             "the ground at the start did not load in {} s",
-                            GROUND_WAIT.as_secs()
+                            ground_wait().as_secs()
                         )));
                     }
                     None => Phase::DriveGround(since),

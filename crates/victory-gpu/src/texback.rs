@@ -214,6 +214,110 @@ pub(crate) struct Back {
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    /// Title frames presented when it was recorded ([`crate::queue::frames_presented`]).
+    frame: u64,
+    /// One of the water's kinds (not the phone's photo): counted in [`PENDING`].
+    water: bool,
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        if self.water {
+            pending_done(self.frame);
+        }
+    }
+}
+
+/// Water read-backs recorded and not landed (or dropped), by the title frame
+/// they were recorded in: what [`hold_title`] waits for.
+static PENDING: Mutex<std::collections::BTreeMap<u64, u32>> =
+    Mutex::new(std::collections::BTreeMap::new());
+static PENDING_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Since the start: water read-backs landed, by how many title frames were
+/// presented between their recording and their landing (0, 1, 2, 3, 4+).
+static LAG: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Since the start: title presents held by [`hold_title`], the milliseconds
+/// held, and holds that gave up (the limit).
+static HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn pending_add(frame: u64) {
+    *PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(frame)
+        .or_default() += 1;
+}
+
+fn pending_done(frame: u64) {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = pending.get_mut(&frame) {
+        *n -= 1;
+        if *n == 0 {
+            pending.remove(&frame);
+        }
+    }
+    drop(pending);
+    PENDING_MOVED.notify_all();
+}
+
+/// `VICTORY_WATER_SYNC=<n>` (off without it; 1 to 3): at the title's present
+/// of frame F, the title waits until the water read-backs of frame F-n and
+/// before have landed in its memory (at most 250 ms). The title's CPU samples
+/// the ocean's height and displacement maps (what boats float on) from a ring
+/// of slots a fixed number of its frames after the GPU wrote them, without a
+/// fence (as jaxe found: MrEikka/jaxe, GPL-3.0-or-later, copyback). Sent ahead,
+/// our submissions can land later than that, so the CPU read a slot not yet
+/// written for this lap: wave heights from frames earlier, more wrong the
+/// longer the step (`VICTORY_GAME_STEP_MS`).
+fn water_sync() -> Option<u64> {
+    static N: OnceLock<Option<u64>> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_WATER_SYNC")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|n| (1..=3).contains(n));
+        if let Some(n) = n {
+            tracing::info!(n, "water read-backs: the title's present waits for those of {n} frame(s) back (VICTORY_WATER_SYNC)");
+        }
+        n
+    })
+}
+
+/// At the title's present of frame `frame` (on its thread): with
+/// [`water_sync`], waits for the water read-backs it asks for.
+pub(crate) fn hold_title(frame: u64) {
+    let Some(n) = water_sync() else {
+        return;
+    };
+    // Recorded with `t` frames presented: drawn for frame t+1. Wanted landed:
+    // frames up to F-n, i.e. t < F-n.
+    let Some(limit) = frame.checked_sub(n) else {
+        return;
+    };
+    let waits = |p: &std::collections::BTreeMap<u64, u32>| p.keys().next().is_some_and(|&t| t < limit);
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if !waits(&pending) {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let _held = crate::timeline::span("the title's present waits for water read-backs");
+    let most = std::time::Duration::from_millis(250);
+    let mut gave_up = false;
+    while waits(&pending) {
+        let Some(left) = most.checked_sub(began.elapsed()) else {
+            gave_up = true;
+            break;
+        };
+        pending = PENDING_MOVED
+            .wait_timeout(pending, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    drop(pending);
+    HELD[0].fetch_add(1, Ordering::Relaxed);
+    HELD[1].fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+    HELD[2].fetch_add(u64::from(gave_up), Ordering::Relaxed);
 }
 
 impl Back {
@@ -280,6 +384,11 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    let frame = crate::queue::frames_presented();
+    let water = !(desc.Width == 960 && desc.Height == 536);
+    if water {
+        pending_add(frame);
+    }
     Some(Back {
         buffer,
         size: total,
@@ -288,6 +397,8 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         mips,
         layout: target.layout,
         ticket: target.ticket,
+        frame,
+        water,
     })
 }
 
@@ -324,8 +435,12 @@ pub(crate) fn flush() {
         std::mem::take(&mut *waiting)
     };
     for back in backs {
+        if back.water {
+            let lag = crate::queue::frames_presented().saturating_sub(back.frame);
+            LAG[(lag as usize).min(4)].fetch_add(1, Ordering::Relaxed);
+        }
         put(&back);
-        recycle(back.size, back.buffer);
+        recycle(back.size, back.buffer.clone());
     }
 }
 
@@ -421,6 +536,15 @@ fn put(back: &Back) {
             swizzle = back.layout.desc.swizzle.0,
             not_tiled = UNTILED.load(Ordering::Relaxed),
             "texture readback landed"
+        );
+        let lag: Vec<u64> = LAG.iter().map(|l| l.load(Ordering::Relaxed)).collect();
+        tracing::info!(
+            ?lag,
+            held = HELD[0].load(Ordering::Relaxed),
+            held_ms = HELD[1].load(Ordering::Relaxed),
+            gave_up = HELD[2].load(Ordering::Relaxed),
+            "water read-backs landed so far by title frames presented since they were recorded \
+             (0, 1, 2, 3, 4+); title presents held for them (VICTORY_WATER_SYNC)"
         );
     }
 }
