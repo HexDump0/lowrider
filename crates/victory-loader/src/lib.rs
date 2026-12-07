@@ -49,6 +49,8 @@ pub mod game_step;
 #[cfg(windows)]
 pub mod stream_budget;
 #[cfg(windows)]
+pub mod slot_defer;
+#[cfg(windows)]
 mod threads;
 #[cfg(windows)]
 mod thunks;

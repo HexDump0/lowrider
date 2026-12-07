@@ -127,6 +127,8 @@ mod probe;
 #[cfg(windows)]
 mod records;
 #[cfg(windows)]
+pub mod slotfree;
+#[cfg(windows)]
 pub mod um;
 
 #[cfg(windows)]

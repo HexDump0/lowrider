@@ -36,6 +36,9 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 pub use victory_gpu::port_descriptors;
 #[cfg(windows)]
 pub use victory_gpu::um::require as require_unified_memory;
+/// Freed view slots held back from the title's pool (`VICTORY_SLOT_DEFER`).
+#[cfg(windows)]
+pub use victory_gpu::slotfree;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

@@ -433,6 +433,18 @@ pub fn run(
         // SAFETY: as above.
         unsafe { victory_loader::game_step::apply_asked(image.base(), size) };
     }
+    // Freed view slots held back from the title's pool until no list in
+    // flight names them (VICTORY_SLOT_DEFER, off without it).
+    #[cfg(windows)]
+    if execute && let Some(frames) = victory_hle::slotfree::asked() {
+        let size = image.info().size_of_image as usize;
+        let handler = victory_hle::slotfree::freed as *const () as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet; the
+        // handler is a function of ours.
+        if let Ok(push) = unsafe { victory_loader::slot_defer::place(image.base(), size, handler) } {
+            victory_hle::slotfree::placed(push, frames);
+        }
+    }
     // The title's LOD and culling settings (VICTORY_LOD_SCALE,
     // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
     #[cfg(windows)]

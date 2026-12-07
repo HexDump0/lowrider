@@ -473,7 +473,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 
 /// The number of the newest submission that may name what is alive now:
 /// those the title made and the host has not begun get the next numbers.
-fn newest_submission() -> u64 {
+pub(crate) fn newest_submission() -> u64 {
     STARTED.load(Ordering::Acquire) + crate::queue::queued()
 }
 
@@ -4960,6 +4960,9 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         stage.next("submit: gathering what to ask about");
+        // Freed view slots whose lists have run go back to the title's pool
+        // (`VICTORY_SLOT_DEFER`).
+        crate::slotfree::send();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         let started = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
