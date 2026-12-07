@@ -2048,7 +2048,13 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        // (`VICTORY_MESH_BATCH_DIRECT`: a run of held draws stays open; the draw flushes it
+        // itself when it is not held)
+        if crate::host::mesh_batch_direct() > 0 {
+            with_state_held(this, |list, s| s.dispatch_mesh(list, x));
+        } else {
+            with_state(this, |list, s| s.dispatch_mesh(list, x));
+        }
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)

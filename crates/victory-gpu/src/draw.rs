@@ -722,6 +722,9 @@ struct HeldMesh {
     index_base: u32,
     /// Its draw arguments' slot in the ring (bytes).
     slot_at: u64,
+    /// A direct draw (`crate::host::mesh_batch_direct`): its groups, drawn with arguments of
+    /// ours (no slot in the ring).
+    direct: Option<u32>,
     /// The stencil reference set at its execution.
     stencil: Option<u32>,
     /// Group slots of all of the output, for the groups probe.
@@ -5530,6 +5533,25 @@ impl State {
         if emu.indexed && precise.is_none() {
             return false;
         }
+        // `VICTORY_MESH_BATCH_DIRECT`: held as the indirect executions are.
+        let held = crate::host::mesh_batch_direct();
+        if held > 0
+            && x <= 65_535
+            && let Some(l7) = &precise
+            && bufs.ring.is_some()
+        {
+            let region = (u64::from(x) * emu.slot_bytes()).next_multiple_of(256);
+            if region <= bufs.out_size / 4 {
+                if self.mesh_run_end + region > bufs.out_size {
+                    self.flush_mesh(list, line!());
+                }
+                return self.held_direct_mesh(list, emu, (bufs, l7), x, region, held);
+            }
+        }
+        // (a run held before this draw goes first)
+        if list.mesh_held() {
+            self.flush_mesh(list, line!());
+        }
         // With precise barriers, consecutive draws take turns at regions of
         // the output (`crate::host::mesh_ring`): only coming back to the
         // first waits for the vertex shading that read them.
@@ -5619,6 +5641,60 @@ impl State {
         }
         self.drew(list, Some(&emu.cs));
         self.drew(list, Some(p));
+        true
+    }
+
+    /// A direct emulated mesh draw of `x` groups held
+    /// (`crate::host::mesh_batch_direct`): its compute half writes `region` bytes of the output
+    /// from the run's end at once; its draw half waits in the run ([`Self::flush_mesh`]).
+    fn held_direct_mesh(
+        &mut self,
+        list: &HostList,
+        emu: &EmulatedMesh,
+        (bufs, l7): (&crate::host::MeshEmuBuffers, &ID3D12GraphicsCommandList7),
+        x: u32,
+        region: u64,
+        most: u32,
+    ) -> bool {
+        if self.mesh_run.is_empty() {
+            // The draws of the run before, done reading the output.
+            // SAFETY: an open list; the buffer lives as long as the process.
+            unsafe { mesh_barrier(l7, &[(&bufs.out, OUT_READ, OUT_WRITE)]) };
+        }
+        if !self.bind_emulated(list, emu) {
+            return false;
+        }
+        let out_gpu = bufs.out_gpu + self.mesh_run_end;
+        self.mesh_run_end += region;
+        let capacity = emu.capacity(region);
+        let index_base = emu.index_base(region);
+        let ctrl = [0, capacity, 0, index_base];
+        let l = &list.list;
+        // SAFETY: an open list with the compute half bound; the buffers live as long as the
+        // process.
+        unsafe {
+            l.SetComputeRoot32BitConstants(emu.ctrl_param, 4, ctrl.as_ptr().cast(), 0);
+            l.SetComputeRootUnorderedAccessView(emu.out_param, out_gpu);
+            l.SetComputeRootUnorderedAccessView(emu.meta_param, bufs.meta_gpu);
+            l.Dispatch(x, 1, 1);
+        }
+        self.drew(list, Some(&emu.cs));
+        self.mesh_run.push(HeldMesh {
+            pipeline: self.pipeline,
+            graphics: self.graphics.clone(),
+            out_gpu,
+            capacity,
+            index_base,
+            slot_at: 0,
+            direct: Some(x),
+            stencil: self.stencil,
+            #[cfg(feature = "diagnostics")]
+            full_capacity: emu.capacity(bufs.out_size),
+        });
+        list.set_mesh_held(true);
+        if self.mesh_run.len() as u32 >= most.max(crate::host::mesh_batch()) {
+            self.flush_mesh(list, 0);
+        }
         true
     }
 
@@ -5964,12 +6040,13 @@ impl State {
             capacity,
             index_base,
             slot_at,
+            direct: None,
             stencil: self.stencil,
             #[cfg(feature = "diagnostics")]
             full_capacity: emu.capacity(bufs.out_size),
         });
         list.set_mesh_held(true);
-        if self.mesh_run.len() as u32 >= batch {
+        if self.mesh_run.len() as u32 >= batch.max(crate::host::mesh_batch_direct()) {
             self.flush_mesh(list, 0);
         }
         true
@@ -6068,6 +6145,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let samples: Vec<(u64, u32, u32)> = run
             .iter()
+            .filter(|h| h.direct.is_none())
             .map(|h| (h.slot_at, h.capacity, h.full_capacity))
             .collect();
         let pipeline = self.pipeline;
@@ -6094,7 +6172,19 @@ impl State {
                     unsafe {
                         l.SetGraphicsRootShaderResourceView(emu.vs_param, held.out_gpu);
                         l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
-                        if emu.indexed {
+                        if let Some(groups) = held.direct {
+                            if emu.indexed {
+                                self.emulated_indices(
+                                    list,
+                                    emu,
+                                    held.out_gpu + u64::from(held.index_base),
+                                    groups,
+                                );
+                                l.DrawIndexedInstanced(groups * emu.indices(), 1, 0, 0, 0);
+                            } else {
+                                l.DrawInstanced(emu.vertices(), groups, 0, 0);
+                            }
+                        } else if emu.indexed {
                             self.emulated_indices(
                                 list,
                                 emu,

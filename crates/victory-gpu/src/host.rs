@@ -4127,6 +4127,26 @@ fn batch_asked() -> bool {
         .is_some_and(|n| n >= 2)
 }
 
+/// Direct emulated mesh draws held as the indirect ones are
+/// (`VICTORY_MESH_BATCH_DIRECT=<most in a run>`, off unless set; needs
+/// [`mesh_batch`]): a direct draw's compute half writes its own region of the
+/// output at once, with no barrier, and its draw half (its draw arguments
+/// known here) waits with the run's. Without it every direct draw is a
+/// compute dispatch, a barrier the whole card waits at (on GFX8 a write-back
+/// and invalidation of the L2 cache) and a draw: thousands a frame.
+pub(crate) fn mesh_batch_direct() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        let asked = std::env::var("VICTORY_MESH_BATCH_DIRECT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let n = if mesh_batch() > 0 { asked.min(256) } else { 0 };
+        tracing::info!(asked, n, "batched direct emulated mesh draws (VICTORY_MESH_BATCH_DIRECT)");
+        n
+    })
+}
+
 pub(crate) fn mesh_batch() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
