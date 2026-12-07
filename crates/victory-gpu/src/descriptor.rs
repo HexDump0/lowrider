@@ -1273,6 +1273,14 @@ pub(crate) fn canon_heap(count: u32) -> Option<&'static Heap> {
     Some(heap)
 }
 
+/// The layer wrote the record at `handle` in the title's stead: it is looked
+/// at again as one the title wrote (`crate::slotfree`, at a held slot's
+/// return to the pool).
+#[cfg(windows)]
+pub(crate) fn rewritten(handle: u64) {
+    mirror(handle);
+}
+
 #[cfg(windows)]
 pub(crate) fn title_view_heaps(mut each: impl FnMut(&Heap)) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());

@@ -29,7 +29,10 @@
 //! a held slot, its record whole, was found changed and the other
 //! texture's bytes were uploaded into the old host texture, laid out as the
 //! old one (a face of coloured blocks, run 2026-12-07 21:52). A texture
-//! that keeps its memory is uploaded through its live slots as before. The
+//! that keeps its memory is uploaded through its live slots as before.
+//!
+//! At the push the record is made to read as no view and the layer is told,
+//! as at a title write ([`finish_send`]): what the slot named is let go then. The
 //! push itself is the title's function as it was, a compare-and-exchange loop
 //! on the pool's globals, which may run on any thread.
 //!
@@ -284,6 +287,17 @@ fn finish_send(push: usize, (ready, early, waited_frames): (Vec<u64>, u64, u64))
     // trampoline), for a slot the title freed and nothing has taken since.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
     for slot in ready {
+        // The record reads as no view from here, and the layer looks at it
+        // again as at a title write: what it named is let go now. The push
+        // writes over the same word, a store the layer is not told of: with
+        // the title's own free the slot was handed out again at once and
+        // written (and told), here it may lie in the pool for long, its host
+        // texture held (run 2026-12-07 22:04: the card's memory 6.6 to 9.4 GB
+        // in 40 s, stopped for memory).
+        // SAFETY: the slot's record, which the title gave up and which no
+        // thread writes until the pool hands the slot out again.
+        unsafe { (slot as *mut u32).write_volatile(0) };
+        crate::descriptor::rewritten(slot);
         push(slot);
     }
 }
