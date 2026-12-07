@@ -2290,3 +2290,92 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
         assert_eq!(wave, Some(want), "host waves from {min}");
     }
 }
+
+/// `VICTORY_PACK_GROUPS` on a host of 64-lane waves: a wave32 program of one console wave a
+/// group (32 threads) whose threads read across lanes (`v_mbcnt`, `v_readlane`, EXEC's count)
+/// and use their group id stores the same words packed two groups to a host group (3 host
+/// groups for 5 console ones, the count read from `SLOT_PACK`) as unpacked (5 groups), and the
+/// sixth console group, the upper half of the last host group, stores nothing.
+#[test]
+fn packed_console_groups_store_what_unpacked_ones_do() {
+    let groups = 5u32;
+    let words: Vec<u32> = vec![
+        0xBE8D_0380, // s_mov_b32 s13, 0
+        0xBE8C_0304, // s_mov_b32 s12, s4
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 6,
+        125 << 25, // s_load_dwordx4 s[8:11], s[12:13], 0
+        0xD765_0001,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0x7E0A_0205, // v_mov_b32 v5, s5 (the group id)
+        0x4A0A_0105, // v_add_nc_u32 v5, v5, v0
+        0xD760_0006,
+        0x0001_3F05, // v_readlane_b32 s6, v5, 31
+        0xBE87_0F7E, // s_bcnt1_i32_b32 s7, exec_lo
+        0x8F06_9006, // s_lshl_b32 s6, s6, 16
+        0x8F07_8807, // s_lshl_b32 s7, s7, 8
+        0x8806_0706, // s_or_b32 s6, s6, s7
+        0x3804_0206, // v_or_b32 v2, s6, v1
+        0x8F0E_8705, // s_lshl_b32 s14, s5, 7
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0x4A06_060E, // v_add_nc_u32 v3, s14, v3
+        0xE070_1000,
+        0x8002_0203, // buffer_store_dword v2, v3, s[8:11], 0 offen
+        S_ENDPGM,
+    ];
+    let mut native = native_of(&[], false, 32);
+    native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    // 5 user SGPRs, the group id along x in s5.
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: 5 << 1 | 1 << 7,
+        threads: [32, 1, 1],
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let want: Vec<u32> = (0..groups * 32 + 32)
+        .map(|i| {
+            let (g, t) = (i / 32, i % 32);
+            if g < groups { (g + 31) << 16 | 32 << 8 | t } else { 0 }
+        })
+        .collect();
+    for packed in [false, true] {
+        let was = super::TEST_PACK.replace(Some(packed));
+        let shader = on_64_lanes(&native, &p);
+        super::TEST_PACK.set(was);
+        assert_eq!(
+            shader.root_srvs.contains(&super::shader::SLOT_PACK),
+            packed,
+            "packed {packed}"
+        );
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; not run");
+            return;
+        };
+        let (root, pso) = match host.compute_pipeline(&shader) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("the hardware device does not take this program: {e}; not run");
+                return;
+            }
+        };
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let mut roots = vec![(0, Root::Constants(ud))];
+        if packed {
+            roots.push((1, Root::View { srv: true, data: vec![groups] }));
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots,
+                    views: &[View::RawUav(groups * 32 + 32)],
+                    samplers: &[],
+                    groups: [if packed { groups.div_ceil(2) } else { groups }, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        assert_eq!(out[0], want, "packed {packed}");
+    }
+}

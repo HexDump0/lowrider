@@ -178,6 +178,12 @@ pub fn kill_continue() -> bool {
 
 #[cfg(test)]
 std::thread_local! {
+    /// A test's choice for [`pack_groups_asked`], for its thread only.
+    pub(crate) static TEST_PACK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+std::thread_local! {
     /// A test's choice for [`loop_exit`] and [`join_edges`], for its thread only.
     pub(crate) static TEST_LOOP_EXIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -222,6 +228,10 @@ pub fn pack_groups() -> bool {
 /// Whether `VICTORY_PACK_GROUPS=1` is set ([`pack_groups`] without the host's waves): what the
 /// shader cache keys on, the same before and after the host opens.
 pub fn pack_groups_asked() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PACK.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PACK_GROUPS").is_some_and(|v| v == "1"))
 }

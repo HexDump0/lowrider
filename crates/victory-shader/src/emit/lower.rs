@@ -2963,8 +2963,8 @@ impl<'a> Lower<'a> {
             && let StageIo::Cs(cs) = x.native.io
             && !x.native.wave64
             && cs.threads.iter().product::<u32>() == 32
-            && !console_lanes
-            && !wave32_on_64
+            // (cross-lane code only where each console wave keeps to its own half already)
+            && (!console_lanes || wave32_on_64)
             && s.lds_dwords == 0
             && halves.is_none()
             && exchange.is_none()
@@ -4013,7 +4013,7 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
-        if self.pack.is_some() && self.s.flags & flags::WAVE_OPS != 0 {
+        if self.pack.is_some() && !self.wave32_on_64 && self.s.flags & flags::WAVE_OPS != 0 {
             return Err(Stop::Fail(ShaderError::Unsupported {
                 offset: 0,
                 what: PACK_WAVE_OPS,
@@ -7777,6 +7777,13 @@ impl<'a> Lower<'a> {
             self.entry_lane_index()
         };
         let f = self.s.m.bin(e, Bin::Add, base, lane);
+        // (`VICTORY_PACK_GROUPS`: host lanes 32..63 are the next console group's threads)
+        let f = if self.pack.is_some() {
+            let k31 = self.s.m.i32(31);
+            self.s.m.bin(e, Bin::And, f, k31)
+        } else {
+            f
+        };
         self.s.flags |= flags::WAVE_OPS;
         let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
         Val::I32(match c {
