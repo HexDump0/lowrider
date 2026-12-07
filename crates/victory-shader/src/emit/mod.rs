@@ -178,6 +178,52 @@ pub fn kill_continue() -> bool {
 
 #[cfg(test)]
 std::thread_local! {
+    /// A test's choice for [`loop_exit`] and [`join_edges`], for its thread only.
+    pub(crate) static TEST_LOOP_EXIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_LOOP_EXIT=1` (off unless set): a counted loop whose back edge is a latch block of
+/// its own (reached from one branch whose other side leaves the loop) meets its iteration limit
+/// ([`loop_limit`]) in that branch and leaves through the loop's own exit, instead of returning
+/// from the program (`Lower::abort_block`) at the latch. That return inside each loop made AMD's
+/// compiler keep the values of the whole program live through its loops (larp, on an RX 7900 XT:
+/// CS_Gather_Classified_19, the clouds' gather, 256 VGPRs and spills -> 144). A lane stopped by
+/// the limit then goes on after the loop (a pixel lane is no longer discarded there). Part of
+/// the translation: the shader cache keys on it. Ported from larp ca64b8f (GPLv3; from cool_fox
+/// 6becc5fc2), as this tree's `shadow_mask` light loop already did for one program.
+///
+/// Not a win on GCN here (RX 580, RADV/ACO, wave64; offline `translate --pipelines` with
+/// shader stats, 2026-12-07): the 94 pipelines of hash prefix a0 3% fewer instructions but ACO's
+/// inverse throughput 19% and latency 8% higher; the clouds' gather `bc6ca78d5425c179` stays at
+/// 256 VGPRs, its SGPR spills 140 -> 255.
+pub fn loop_exit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOP_EXIT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_EXIT").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_JOIN_EDGES=1` (off unless set): empty edge blocks are left out of the module
+/// (`bitcode::Module::skip_empty_edges`), so that a loop whose exits all lead to one join has
+/// one exit block, as DXC's code has, not one empty block per exit, which the AMD compiler
+/// joined behind per-lane flags (larp: CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45). Exact:
+/// no instruction moves. Part of the translation: the shader cache keys on it. Ported from larp
+/// ca64b8f (GPLv3; from cool_fox 1e316adbe).
+///
+/// No change on GCN here (RX 580, the same 94 pipelines and the clouds' gather, 2026-12-07).
+pub fn join_edges() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOP_EXIT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_EDGES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+std::thread_local! {
     /// A test's choice for [`kill_continue`], for its thread only.
     pub(crate) static TEST_KILL_CONTINUE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }

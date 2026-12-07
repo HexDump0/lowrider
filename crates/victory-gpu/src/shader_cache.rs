@@ -128,6 +128,15 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::records_carry_ranges() {
             bytes.extend_from_slice(b"record ranges carried\0");
         }
+        // The loop switches ported from larp (`VICTORY_LOOP_EXIT`,
+        // `VICTORY_JOIN_EDGES`): only when on, so that the translations made
+        // without them stay valid.
+        if victory_shader::emit::loop_exit() {
+            bytes.extend_from_slice(b"loop exits folded\0");
+        }
+        if victory_shader::emit::join_edges() {
+            bytes.extend_from_slice(b"empty edges joined\0");
+        }
         // Mesh programs translated as compute (a host without mesh
         // shaders): likewise only when on.
         if victory_shader::emit::emulate_mesh() {
