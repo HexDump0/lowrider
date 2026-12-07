@@ -2457,7 +2457,19 @@ impl State {
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_PACK {
-                        // Ours: set with the dispatch (`packed_count`).
+                        // Ours: set with the dispatch (`packed_param`); until then a count of 0,
+                        // so that a dispatch that does not set it runs nothing rather than
+                        // reading through a null address.
+                        if let Some(table) = packed_table() {
+                            // SAFETY: an open list; the table lives as long as the process.
+                            unsafe {
+                                if self.dst(compute) {
+                                    l.SetComputeRootShaderResourceView(param, table);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, table);
+                                }
+                            }
+                        }
                         continue;
                     }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
