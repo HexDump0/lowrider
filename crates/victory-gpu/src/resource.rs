@@ -1802,6 +1802,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if filled < floor {
         return true;
     }
+    if ram_short() {
+        return false;
+    }
     match memory {
         // What is kept for the render targets a world makes in its first
         // frame ([`targets_room_kept`]) counts as used.
@@ -1812,6 +1815,76 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// The PC's available memory, in MiB, under which no more host copies of
+/// textures are made past [`texture_floor_bytes`]: `VICTORY_TEXTURE_RAM_FLOOR_MB`
+/// (512 to 16384), else none (0, off).
+///
+/// On a card with little memory for the title (an 8 GB RX 580: room 2 GB of
+/// 5.9 GB of paged title memory) the texture copies grew to the room line
+/// (pool 1,472 -> 2,880 MB over 35 minutes of session play-20261206-204103),
+/// so the free card memory stayed under the residency's reserve and every
+/// page the card wanted up pushed a cold page of the title down into the
+/// PC's memory: title memory on the card 1,709 -> 554 MB, the card driver's
+/// memory in the PC 7.8 -> 9.6 GB, the PC's available memory 2.5 -> 0.5 GB,
+/// and the run was stopped. Below the floor the pool stops growing (it still
+/// lets go and makes copies again within what it holds), so the title keeps
+/// its pages on the card.
+#[cfg(windows)]
+fn ram_floor_mb() -> u64 {
+    static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_RAM_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |mb| if mb == 0 { 0 } else { mb.clamp(512, 16384) });
+        if mb != 0 {
+            tracing::info!(
+                floor_mb = mb,
+                "texture copies stop growing while the PC's available memory is under the floor (VICTORY_TEXTURE_RAM_FLOOR_MB)"
+            );
+        }
+        mb
+    })
+}
+
+/// Whether the PC's available memory is under [`ram_floor_mb`], asked of the
+/// system at most every half second.
+#[cfg(windows)]
+fn ram_short() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let floor = ram_floor_mb();
+    if floor == 0 {
+        return false;
+    }
+    // The half second of the last asking, counted from 1, and its answer in
+    // the lowest bit.
+    let half = crate::host::now_ms() / 500 + 1;
+    let last = LAST.load(Relaxed);
+    if last >> 1 == half {
+        return last & 1 != 0;
+    }
+    let available = crate::host::available_physical_ram().map(|b| b >> 20);
+    let short = available.is_some_and(|mb| mb < floor);
+    let was = last & 1 != 0;
+    LAST.store((half << 1) | u64::from(short), Relaxed);
+    if short != was && TIMES.fetch_add(1, Relaxed) < 64 {
+        tracing::info!(
+            short,
+            floor_mb = floor,
+            available_mb = available,
+            "texture copies (VICTORY_TEXTURE_RAM_FLOOR_MB): {}",
+            if short {
+                "the PC's memory is short, the pool stops growing"
+            } else {
+                "the PC's memory is back over the floor"
+            }
+        );
+    }
+    short
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
