@@ -182,6 +182,8 @@ static HOST: OnceLock<Host> = OnceLock::new();
 struct Context {
     // Serializes recording and destruction for this particular temporal history.
     live: Mutex<bool>,
+    /// The upscaler's constants as last configured ([`tune`]), by key.
+    tuned: Mutex<[Option<f32>; TUNE_KEYS.len()]>,
     first_dispatch: std::sync::Once,
     // The FFX API requires pointers in the creation descriptor to remain
     // live through destroy, including our replacement backend.
@@ -559,6 +561,7 @@ extern "C" fn ffxCreateContext(
         unsafe { *context } as usize,
         Arc::new(Context {
             live: Mutex::new(true),
+            tuned: Mutex::new([None; TUNE_KEYS.len()]),
             first_dispatch: std::sync::Once::new(),
             creation: CreateChain {
                 description: upscale,
@@ -644,6 +647,97 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         );
     }
     code
+}
+
+/// `ffxConfigureDescUpscaleKeyValue` (FFX API, `ffx_upscale.h`): the upscaler's constant
+/// overrides.
+#[repr(C)]
+struct UpscaleKeyValue {
+    header: Header,
+    key: u64,
+    u64: u64,
+    ptr: *mut c_void,
+}
+
+/// `FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE`.
+const CONFIGURE_UPSCALE_KEY_VALUE: u64 = 0x1_0007;
+
+/// The keys of [`UpscaleKeyValue`] by the names `VICTORY_FSR_TUNE` takes (`FfxApiConfigureUpscaleKey`,
+/// 0..4; FSR 3.1.1 and 3.1.4 on): velocity factor (default 1, 0..1), reactiveness scale (1),
+/// shading change scale (1), accumulation added per frame (0.333, 0..1), least disocclusion
+/// accumulation (-0.333, -1..1).
+const TUNE_KEYS: [&str; 5] = ["velocity", "reactive", "shading", "accumulation", "disocclusion"];
+
+/// The upscaler's constants asked for (`VICTORY_FSR_TUNE=<name>=<value>,...`, names of
+/// [`TUNE_KEYS`]), or from a file read again every second while the game runs
+/// (`VICTORY_FSR_TUNE_FILE=<path>`, the same text; a line starting with `#` is left out): at
+/// several frames a second the upscaler's history spans far more time than at 60, and what it
+/// leaves behind a moving object (ghosting) stays for long; these trade it against flicker.
+fn tune_asked() -> [Option<f32>; TUNE_KEYS.len()] {
+    use std::sync::Mutex as M;
+    static CACHE: M<Option<(std::time::Instant, [Option<f32>; TUNE_KEYS.len()])>> = M::new(None);
+    fn parse(text: &str) -> [Option<f32>; TUNE_KEYS.len()] {
+        let mut out = [None; TUNE_KEYS.len()];
+        for part in text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .flat_map(|l| l.split([',', ';']))
+        {
+            let Some((name, value)) = part.split_once('=') else { continue };
+            let name = name.trim().to_ascii_lowercase();
+            if let (Some(i), Ok(v)) = (
+                TUNE_KEYS.iter().position(|k| *k == name),
+                value.trim().parse::<f32>(),
+            ) && v.is_finite()
+            {
+                out[i] = Some(v);
+            }
+        }
+        out
+    }
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, values)) = *cache
+        && at.elapsed() < std::time::Duration::from_secs(1)
+    {
+        return values;
+    }
+    let mut values = std::env::var("VICTORY_FSR_TUNE").map(|t| parse(&t)).unwrap_or_default();
+    if let Ok(path) = std::env::var("VICTORY_FSR_TUNE_FILE")
+        && let Ok(text) = std::fs::read_to_string(path.trim())
+    {
+        for (to, from) in values.iter_mut().zip(parse(&text)) {
+            if from.is_some() {
+                *to = from;
+            }
+        }
+    }
+    *cache = Some((std::time::Instant::now(), values));
+    values
+}
+
+/// Configures the upscaler's constants that [`tune_asked`] changed since this context's last.
+fn tune(host: &Host, context: *mut *mut c_void, ctx: &Context) {
+    let asked = tune_asked();
+    let mut tuned = ctx.tuned.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, (want, had)) in asked.iter().zip(tuned.iter_mut()).enumerate() {
+        let Some(mut value) = *want else { continue };
+        if *had == Some(value) {
+            continue;
+        }
+        let mut kv = UpscaleKeyValue {
+            header: Header {
+                kind: CONFIGURE_UPSCALE_KEY_VALUE,
+                next: std::ptr::null_mut(),
+            },
+            key: key as u64,
+            u64: 0,
+            ptr: (&raw mut value).cast(),
+        };
+        // SAFETY: the provider's configure on its own live context; the value outlives the call.
+        let code = unsafe { (host.configure)(context, &raw mut kv.header) };
+        tracing::info!(key = TUNE_KEYS[key], value, code, "FidelityFX upscaler constant set (VICTORY_FSR_TUNE)");
+        *had = Some(value);
+    }
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -792,6 +886,7 @@ fn record_dispatch(
     if let Some(pre) = pre_exposure() {
         dispatch.settings[3] = pre.to_bits();
     }
+    tune(host, context, ctx);
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
