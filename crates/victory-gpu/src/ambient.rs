@@ -420,6 +420,24 @@ fn frame_ms(role: Role) -> f32 {
     dt
 }
 
+/// The least light around in estimate mode (`VICTORY_AMBIENT_FLOOR=<level>`; unset or 0: none).
+/// The estimate is taken from the screen, so dark ground in view made the shade black ("day
+/// turns to night"); a constant cured that but put an even grey in every shade. With a floor the
+/// estimate keeps its colour and never goes under the level, tinted by the slow mean's colour
+/// (the sky's blue outdoors, the lamps' warmth inside). Ported from bymsec/victory-rx580 339b2b0
+/// (GPL-3.0-or-later), whose RX 580 launcher sets 0.15 with `VICTORY_AMBIENT=1`.
+fn floor_level() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_FLOOR").unwrap_or_default();
+        let v = set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+        if v > 0.0 {
+            tracing::info!(floor = v, "the stand-in's light never goes under a floor (VICTORY_AMBIENT_FLOOR)");
+        }
+        v
+    })
+}
+
 fn filter() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -454,7 +472,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -465,7 +483,7 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt; float least;
-    float filter;
+    float filter; float floor_level;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -765,6 +783,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // (VICTORY_AMBIENT_FLOOR) Never under `floor_level`, in the slow mean's colour (its
+    // saturation held to a sane range): dark ground in view no longer turns the shade to night.
+    if (floor_level > 0.0) {
+        float3 mean = max(cells[CELLS].rgb, 0.0);
+        float3 tint = mean / max(dot(mean, LUMA), 1e-4);
+        tint = dot(mean, LUMA) > 1e-5 ? clamp(tint, 0.6, 1.6) : float3(1.0, 0.98, 0.94);
+        found = max(found, tint * floor_level * open);
+    }
     float3 was = unpack(light[p]);
     // Filter magenta, green, or electric-blue garbage probes left by uninitialized/corrupted memory on AMD.
     if (is_garbage_probe(was)) was = 0.0;
@@ -990,7 +1016,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 17];
+    let mut words = [0u32; 18];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -1011,6 +1037,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
     words[16] = filter().to_bits();
+    words[17] = floor_level().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1018,7 +1045,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
