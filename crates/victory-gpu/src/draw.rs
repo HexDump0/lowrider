@@ -2456,6 +2456,10 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if srv && slot == victory_shader::emit::SLOT_PACK {
+                        // Ours: set with the dispatch (`packed_count`).
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -4722,6 +4726,21 @@ impl State {
                 };
             }
         }
+        // `VICTORY_PACK_GROUPS`: two console groups to a host group, and the program told the
+        // console's count along x.
+        let x = match packed_param(p) {
+            Some(param) => match packed_table() {
+                Some(table) => {
+                    // SAFETY: an open list; the table lives as long as the process.
+                    unsafe {
+                        list.list.SetComputeRootShaderResourceView(param, table + 4 * u64::from(x.min(PACK_TABLE - 1)))
+                    };
+                    x.div_ceil(2)
+                }
+                None => return,
+            },
+            None => x,
+        };
         #[cfg(feature = "diagnostics")]
         let probed = self.probe_before(list, p, [x, y, z]);
         #[cfg(feature = "diagnostics")]
@@ -6822,6 +6841,25 @@ impl State {
             why("prepare failed");
             return false;
         }
+        // `VICTORY_PACK_GROUPS`: the program reads the console's count of groups along x from
+        // the clamped record itself; the host runs that many groups, of which the first half
+        // hold two console groups each and the rest leave at once.
+        if kind == DISPATCH
+            && let Some(param) = packed_param(p)
+        {
+            if max != 1 {
+                once!(pipeline = p.name, max, "a packed program dispatched by several records: not run");
+                why("packed program with several records");
+                return false;
+            }
+            // SAFETY: an open list; the scratch buffer lives as long as the list holds it.
+            unsafe {
+                // The clamp's writes reach shader reads too, not only the argument fetch.
+                list.list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+                list.list
+                    .SetComputeRootShaderResourceView(param, bounded.GetGPUVirtualAddress() + at);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(
@@ -7562,4 +7600,41 @@ unsafe fn mesh_barrier(l7: &ID3D12GraphicsCommandList7, buffers: &[(&ID3D12Resou
             },
         }]);
     }
+}
+
+/// Numbers 0 to [`PACK_TABLE`] - 1 in a buffer, for packed programs' direct dispatches
+/// (`VICTORY_PACK_GROUPS`): the root view at entry `x` tells the program `x`.
+const PACK_TABLE: u32 = 65536;
+
+/// The card address of the table of [`PACK_TABLE`] numbers, made once.
+fn packed_table() -> Option<u64> {
+    static TABLE: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            let (buffer, at) = crate::host::host()?.upload_buffer(u64::from(PACK_TABLE) * 4)?;
+            for n in 0..PACK_TABLE {
+                // SAFETY: a mapped buffer of PACK_TABLE dwords.
+                unsafe { at.cast::<u32>().add(n as usize).write_unaligned(n) };
+            }
+            // SAFETY: a live buffer.
+            let address = unsafe { buffer.GetGPUVirtualAddress() };
+            tracing::info!("packed compute programs (VICTORY_PACK_GROUPS): two console groups of 32 to a host group");
+            Some((buffer, address))
+        })
+        .as_ref()
+        .map(|(_, address)| *address)
+}
+
+/// The root parameter of a packed compute program's count of console groups
+/// (`victory_shader::emit::SLOT_PACK`), if `p` is one.
+fn packed_param(p: &HostPipeline) -> Option<u32> {
+    if !p.compute {
+        return None;
+    }
+    p.stages
+        .first()?
+        .root_srvs
+        .iter()
+        .find(|&&(slot, _)| slot == victory_shader::emit::SLOT_PACK)
+        .map(|&(_, param)| param)
 }

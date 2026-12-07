@@ -145,7 +145,7 @@ pub use shader::{
     MESH_EMU_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_PLACES_AT,
     RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, RECORD_TAG,
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_PACK, SLOT_STRIDES, SLOT_STRIDES_BYTES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
     USER_MEMORY_CARD, USER_RECORDS,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
@@ -203,6 +203,27 @@ pub fn loop_exit() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_EXIT").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_PACK_GROUPS=1` (off unless set): on a host of 64-lane waves only (AMD GCN), a
+/// compute program whose console groups are one wave of 32 threads that keep to themselves (no
+/// cross-lane code, no group memory, no group barrier) runs two console groups in one host group
+/// of 64 (`lower::PACK`): the console's group `2g + h` in host group `g`, half `h`. Such programs
+/// otherwise fill half of every host wave: the clouds' gather (`bc6ca78d5425c179`, 256 VGPRs,
+/// one wave a SIMD) ran its ~220 groups as two rounds of half-empty waves on the RX 580's 144
+/// SIMDs. The host reads the console group count from [`SLOT_PACK`]; lanes past it leave at
+/// entry. A program that turns out to need wave operations is translated unpacked. Part of the
+/// translation: the shader cache keys on it.
+pub fn pack_groups() -> bool {
+    // (The host's waves are told when it opens: asked each time.)
+    pack_groups_asked() && lower::host_max_wave() >= 64 && lower::host_min_wave() >= 64
+}
+
+/// Whether `VICTORY_PACK_GROUPS=1` is set ([`pack_groups`] without the host's waves): what the
+/// shader cache keys on, the same before and after the host opens.
+pub fn pack_groups_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PACK_GROUPS").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_JOIN_EDGES=1` (off unless set): empty edge blocks are left out of the module

@@ -137,6 +137,10 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::join_edges() {
             bytes.extend_from_slice(b"empty edges joined\0");
         }
+        // Console groups of 32 packed two to a host group (`VICTORY_PACK_GROUPS`).
+        if victory_shader::emit::pack_groups_asked() {
+            bytes.extend_from_slice(b"groups packed\0");
+        }
         // Mesh programs translated as compute (a host without mesh
         // shaders): likewise only when on.
         if victory_shader::emit::emulate_mesh() {

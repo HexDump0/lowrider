@@ -74,6 +74,10 @@ pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// The root SRV of ours a packed compute program (`VICTORY_PACK_GROUPS`, `lower::PACK`) reads
+/// the dispatch's console group count along x from, at byte 0: an indirect dispatch's clamped
+/// record, or for a direct one the host's table of numbers at that count.
+pub const SLOT_PACK: u8 = 252;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -437,6 +441,9 @@ pub(crate) struct Shader {
     pub subwaves: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
+    /// The host's `[numthreads]` where it differs from the console's [`Self::threads`]: two
+    /// console groups of 32 threads in one host group of 64 (`VICTORY_PACK_GROUPS`).
+    pub host_threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
@@ -498,6 +505,7 @@ impl Shader {
             nonuniform_handles: 0,
             subwaves: false,
             threads: None,
+            host_threads: None,
             wave_size: None,
             lds_dwords: 0,
             lds: None,
@@ -1223,7 +1231,7 @@ impl Shader {
             let state = [3, g.max_vertices, 1, 5, 1].map(|n| Some(i32c(&mut self, n)));
             props.push(self.m.md_node(state.to_vec()));
         }
-        if let Some(threads) = self.threads {
+        if let Some(threads) = self.host_threads.or(self.threads) {
             let t = threads.map(|n| Some(i32c(&mut self, n)));
             let t = self.m.md_node(t.to_vec());
             match self.mesh {
@@ -1353,7 +1361,7 @@ impl Shader {
             mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
-            threads: self.threads.unwrap_or_default(),
+            threads: self.host_threads.or(self.threads).unwrap_or_default(),
             wave_size: self.wave_size,
         });
         let hash = [0u8; 20];

@@ -362,8 +362,12 @@ fn lower_mode(
 ) -> Result<Lowered, ShaderError> {
     let idx = LowerIndex::build(parts);
     let mut bad = HashMap::new();
+    // (`VICTORY_PACK_GROUPS`: asked of every compute program; `Lower::new` decides)
+    let mut pack = super::pack_groups() && !counted;
     loop {
+        PACK_REQUEST.set(pack);
         let mut lower = Lower::new(parts, &idx, &bad);
+        PACK_REQUEST.set(false);
         lower.write_pages = pages;
         lower.ray_probe = ray_probe;
         lower.loop_probe = loop_probe;
@@ -387,6 +391,9 @@ fn lower_mode(
                         what: "a phi that does not settle",
                     });
                 }
+            }
+            Err(Stop::Fail(ShaderError::Unsupported { what, .. })) if pack && what == PACK_WAVE_OPS => {
+                pack = false;
             }
             Err(Stop::Fail(e)) => return Err(e),
         }
@@ -907,6 +914,11 @@ struct Lower<'a> {
     /// counts and reductions keep to the lane's own half; its console lane is the host
     /// lane's low 5 bits.
     wave32_on_64: bool,
+    /// `VICTORY_PACK_GROUPS` ([`super::pack_groups`]): two console groups of one wave of 32 in
+    /// a host group of 64, declared `[x, y, 2z]` of the console's `[x, y, z]`: the console
+    /// group along x is `2 * gid.x + tid.z / z` and its thread's `tid.z % z`; lanes past the
+    /// dispatch's console groups ([`super::shader::SLOT_PACK`]) leave at entry. Holds `z`.
+    pack: Option<u32>,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// A mesh program, native or emulated (`s.mesh` is the native one's).
@@ -2481,6 +2493,16 @@ pub(super) fn with_mask_ops_on_numbers<R>(translate: impl FnOnce() -> R) -> R {
     result
 }
 
+thread_local! {
+    /// Whether the translation in progress may pack console groups ([`Lower::pack`]), as
+    /// `lower_mode` asks.
+    static PACK_REQUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The refusal of a packed translation ([`Lower::pack`]) that made wave operations: the program
+/// is translated again unpacked.
+const PACK_WAVE_OPS: &str = "a packed program with wave operations";
+
 pub(super) fn host_max_wave() -> u32 {
     THREAD_MAX_WAVE
         .get()
@@ -2920,6 +2942,39 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(wave);
             }
         }
+        // `VICTORY_PACK_GROUPS`: a console group of one wave of 32 whose threads keep to
+        // themselves, two of them to a host group of 64 (see `pack`).
+        let mut pack = None;
+        if PACK_REQUEST.get()
+            && crate::envs::var_os("VICTORY_PACK_WHY").is_some()
+            && let StageIo::Cs(cs) = x.native.io
+        {
+            eprintln!(
+                "PACK-WHY threads={:?} wave64={} console_lanes={console_lanes} wave32_on_64={wave32_on_64} lds={} halves={} exchange={} barrier={}",
+                cs.threads,
+                x.native.wave64,
+                s.lds_dwords,
+                halves.is_some(),
+                exchange.is_some(),
+                insts().any(|i| i.name() == "s_barrier")
+            );
+        }
+        if PACK_REQUEST.get()
+            && let StageIo::Cs(cs) = x.native.io
+            && !x.native.wave64
+            && cs.threads.iter().product::<u32>() == 32
+            && !console_lanes
+            && !wave32_on_64
+            && s.lds_dwords == 0
+            && halves.is_none()
+            && exchange.is_none()
+            && !insts().any(|i| i.name() == "s_barrier")
+        {
+            pack = Some(cs.threads[2]);
+            s.host_threads = Some([cs.threads[0], cs.threads[1], cs.threads[2] * 2]);
+            // (descriptor indices made of a console group's scalars differ between halves)
+            s.subwaves = true;
+        }
         let mut no_barrier = HashSet::new();
         let mut mesh_info = None;
         let mut mesh_emu = None;
@@ -3101,6 +3156,7 @@ impl<'a> Lower<'a> {
             src0: None,
             console_lanes,
             wave32_on_64,
+            pack,
             split_lds,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
@@ -3832,6 +3888,31 @@ impl<'a> Lower<'a> {
                 self.s.entry = body;
             }
         }
+        if self.pack.is_some() {
+            // (`VICTORY_PACK_GROUPS`) The lanes of a console group past the dispatch's count
+            // (the upper half of the last host group, or of every host group past half the
+            // count where the host runs an indirect dispatch's count of groups) leave at once.
+            let original = self.s.entry;
+            let group = self.program_group_id(0);
+            let srv = self.s.root_srv_handle(super::shader::SLOT_PACK);
+            let (i32t, iu) = (self.s.t.i32, self.s.m.undef(self.s.t.i32));
+            let (at, mask, align) = (self.s.m.i32(0), self.s.m.i8(1), self.s.m.i32(4));
+            let r = self.s.op(
+                original,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[srv, at, iu, mask, align],
+            );
+            let count = self.s.m.extract(original, r, 0);
+            let count = self.s.m.cast(original, Cast::Bitcast, count, i32t);
+            let runs = self.s.m.cmp(original, pred::IULT, group, count);
+            let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(original, Term::CondBr(runs, body, done));
+            self.s.m.terminate(done, Term::Ret);
+            self.s.entry = body;
+        }
         self.find_coherent();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
@@ -3932,6 +4013,12 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if self.pack.is_some() && self.s.flags & flags::WAVE_OPS != 0 {
+            return Err(Stop::Fail(ShaderError::Unsupported {
+                offset: 0,
+                what: PACK_WAVE_OPS,
+            }));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -7608,6 +7695,10 @@ impl<'a> Lower<'a> {
         let lanes = if self.x.native.wave64 { 64 } else { 32 };
         let waves = (x * y * z).div_ceil(lanes);
         let (e, i32t) = (self.s.entry, self.s.t.i32);
+        if self.pack.is_some() {
+            // (`VICTORY_PACK_GROUPS`: one console wave a group, wave index 0 in either half)
+            return Val::I32(self.s.m.i32(waves & 0x3f));
+        }
         // The console's flat thread index: with a console wave run as two
         // host halves, as `thread_id` takes it there; otherwise the host's.
         let flat = if self.console_lanes && self.halves.is_some() {
@@ -7635,7 +7726,13 @@ impl<'a> Lower<'a> {
 
     fn thread_id(&mut self, c: u8) -> Val {
         if !self.console_lanes {
-            return self.compute_id("threadIdInGroup.i32", 95, c);
+            let id = self.compute_id("threadIdInGroup.i32", 95, c);
+            // (`VICTORY_PACK_GROUPS`: the host's z counts two console groups)
+            if let (Some(z), 2, Val::I32(tz)) = (self.pack, c, &id) {
+                let (e, zk) = (self.s.entry, self.s.m.i32(z));
+                return Val::I32(self.s.m.bin(e, Bin::URem, *tz, zk));
+            }
+            return id;
         }
         let [x, y, _] = self.s.threads.expect("compute");
         let e = self.s.entry;
@@ -7953,6 +8050,19 @@ impl<'a> Lower<'a> {
         let Val::I32(g) = self.compute_id("groupId.i32", 94, c) else {
             unreachable!()
         };
+        // (`VICTORY_PACK_GROUPS`: host group g holds the console's 2g and 2g + 1)
+        if let Some(z) = self.pack
+            && c == 0
+        {
+            let Val::I32(tz) = self.compute_id("threadIdInGroup.i32", 95, 2) else {
+                unreachable!()
+            };
+            let e = self.s.entry;
+            let (zk, one) = (self.s.m.i32(z), self.s.m.i32(1));
+            let half = self.s.m.bin(e, Bin::UDiv, tz, zk);
+            let twice = self.s.m.bin(e, Bin::Shl, g, one);
+            return self.s.m.bin(e, Bin::Or, twice, half);
+        }
         match &self.mesh_emu {
             Some(emu) if c == 0 => {
                 let first = emu.group_offset;
