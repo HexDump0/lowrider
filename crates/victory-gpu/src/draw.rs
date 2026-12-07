@@ -4014,6 +4014,12 @@ impl State {
                 served = false;
                 break;
             }
+            // A slot the title freed and `crate::slotfree` holds back from its
+            // pool keeps the texture it showed, for the lists that still name
+            // it: what its memory holds now is another texture's.
+            if heap.handle(index).is_some_and(crate::slotfree::held) {
+                continue;
+            }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a

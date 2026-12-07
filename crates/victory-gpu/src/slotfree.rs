@@ -20,7 +20,16 @@
 //! come since and every host submission begun or queued by then has finished.
 //! Until then the record is left as the title left it, our tag and the view
 //! it named: lists that still name the slot show its old texture. No title
-//! code reads a freed slot's record, and the pool cannot hand it out. The
+//! code reads a freed slot's record, and the pool cannot hand it out.
+//!
+//! And the old texture's bytes stay: the layer's pass over the slots whose
+//! texture memory changed (`crate::draw`) passes over a held slot
+//! ([`held`]). The title often frees a slot because it lets the texture's
+//! memory go, and its pager hands that memory to another texture at once;
+//! a held slot, its record whole, was found changed and the other
+//! texture's bytes were uploaded into the old host texture, laid out as the
+//! old one (a face of coloured blocks, run 2026-12-07 21:52). A texture
+//! that keeps its memory is uploaded through its live slots as before. The
 //! push itself is the title's function as it was, a compare-and-exchange loop
 //! on the pool's globals, which may run on any thread.
 //!
@@ -36,7 +45,7 @@
 //! this layer does not have: here the record itself stays whole until the
 //! push. The hook is placed by `victory_loader::slot_defer`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
@@ -159,6 +168,28 @@ const WAITED_FRAMES: usize = 3;
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicBool = AtomicBool::new(false);
+/// The slots in [`QUEUE`], by their record's address, for [`held`].
+static HELD: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+/// The texture pass's looks at held slots since the last line.
+static PASSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title slot whose record is at `handle` is held back here:
+/// freed, its record still whole. The texture pass leaves its host texture
+/// as it is (module comment).
+pub(crate) fn held(handle: u64) -> bool {
+    if !HAS_WAITING.load(Acquire) {
+        return false;
+    }
+    let held = HELD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|h| h.contains(&handle));
+    if held {
+        PASSED.fetch_add(1, Relaxed);
+    }
+    held
+}
 
 /// The hook is placed: `push` is `desc_view_pool_free` as it was, and a
 /// freed slot waits for `frames` presents and the submissions of then.
@@ -195,6 +226,10 @@ fn defer(slot: u64) {
     if push == 0 {
         return;
     }
+    HELD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new)
+        .insert(slot);
     let (frame, started, finished) = now();
     let out = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -238,6 +273,13 @@ fn finish_send(push: usize, (ready, early, waited_frames): (Vec<u64>, u64, u64))
     }
     COUNTS[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
     COUNTS[PUSHED].fetch_add(ready.len() as u64, Relaxed);
+    // Before the push: once the pool has the slot, a view the title writes
+    // there is a live one, for the texture pass too.
+    if let Some(h) = HELD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        for slot in &ready {
+            h.remove(slot);
+        }
+    }
     // SAFETY: `desc_view_pool_free(slot)` as it was (`victory_loader::slot_defer`'s
     // trampoline), for a slot the title freed and nothing has taken since.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
@@ -262,7 +304,8 @@ pub(crate) fn line(frames: f64) {
     if c[DEFERRED] > 0.0 || waiting > 0 {
         tracing::info!(
             "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} presents \
-             on average), {:.2} given back early for the limit of {LIMIT} (expect 0); {waiting} wait now, {} at most",
+             on average), {:.2} given back early for the limit of {LIMIT} (expect 0); {waiting} wait now, {} at most; \
+             {:.1} looks of the texture pass passed over held slots",
             c[DEFERRED] / frames,
             c[PUSHED] / frames,
             if c[PUSHED] > 0.0 {
@@ -272,6 +315,7 @@ pub(crate) fn line(frames: f64) {
             },
             c[EARLY] / frames,
             MOST.load(Relaxed),
+            PASSED.swap(0, Relaxed) as f64 / frames,
         );
     }
 }
