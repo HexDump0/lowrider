@@ -435,7 +435,8 @@ pub(crate) fn ml_active() -> bool {
     ML_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// `VICTORY_FG_MOTION_GUARD=<degrees>,<metres>` (`1`: 6 degrees, 2.5 metres; off unless set):
+/// `VICTORY_FG_MOTION_GUARD=<degrees>,<metres>[,<hold>]` (`1`: 6 degrees, 2.5 metres; off
+/// unless set; `hold`, 2 unless given, the real frames after one past the line also shown alone):
 /// on the direct path, no frame is generated for a present whose real frame turned the camera
 /// more than `degrees` or moved it more than `metres` since the real frame before it, nor for
 /// the two after such a frame: the real frame is shown alone. At a low real frame rate (about 7
@@ -444,21 +445,29 @@ pub(crate) fn ml_active() -> bool {
 /// moments then judder instead of smearing. Needs the velocity pass's camera ([`camera`]),
 /// captured for it as for ML frame generation; without one a frame is generated as before.
 pub(crate) fn motion_guard() -> Option<(f32, f32)> {
-    static ON: OnceLock<Option<(f32, f32)>> = OnceLock::new();
+    motion_guard_hold().map(|(deg, m, _)| (deg, m))
+}
+
+/// [`motion_guard`] with its `hold`.
+fn motion_guard_hold() -> Option<(f32, f32, u32)> {
+    static ON: OnceLock<Option<(f32, f32, u32)>> = OnceLock::new();
     *ON.get_or_init(|| {
         let raw = std::env::var("VICTORY_FG_MOTION_GUARD").ok()?;
         let raw = raw.trim();
         let guard = if raw == "1" {
-            Some((6.0, 2.5))
+            Some((6.0, 2.5, 2))
         } else {
-            let (deg, m) = raw.split_once(',')?;
-            let (deg, m) = (deg.trim().parse::<f32>().ok()?, m.trim().parse::<f32>().ok()?);
-            (deg > 0.0 && m > 0.0 && deg.is_finite() && m.is_finite()).then_some((deg, m))
+            let mut parts = raw.split(',').map(str::trim);
+            let deg = parts.next()?.parse::<f32>().ok()?;
+            let m = parts.next()?.parse::<f32>().ok()?;
+            let hold = parts.next().map_or(Some(2), |h| h.parse::<u32>().ok())?.min(30);
+            (deg > 0.0 && m > 0.0 && deg.is_finite() && m.is_finite()).then_some((deg, m, hold))
         };
-        if let Some((deg, m)) = guard {
+        if let Some((deg, m, hold)) = guard {
             tracing::info!(
                 degrees = deg,
                 metres = m,
+                hold,
                 "FidelityFX frame generation: no generated frame across fast camera motion (VICTORY_FG_MOTION_GUARD)"
             );
         }
@@ -478,7 +487,7 @@ static GUARD_NO_POSE: AtomicU64 = AtomicU64::new(0);
 
 /// [`motion_guard`]: whether the real frame of camera `pose` is shown without a generated frame.
 fn guard_holds(pose: Option<camera::Pose>, (deg, metres): (f32, f32)) -> bool {
-    const HOLD: u32 = 2;
+    let hold_frames = motion_guard_hold().map_or(2, |g| g.2);
     let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let fast = match (pose, guard.1) {
         (Some(now), Some(before)) => {
@@ -501,7 +510,7 @@ fn guard_holds(pose: Option<camera::Pose>, (deg, metres): (f32, f32)) -> bool {
     };
     guard.1 = pose;
     let hold = if fast {
-        guard.0 = HOLD;
+        guard.0 = hold_frames;
         true
     } else if guard.0 > 0 {
         guard.0 -= 1;
