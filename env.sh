@@ -1,7 +1,8 @@
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 [ -f "$root/run.conf" ] && source "$root/run.conf"
 state=$root/local
-export WINEPREFIX=$state/prefix
+# VICTORY_PREFIX: another prefix (its own wineserver), for tools run beside a game or warm.
+export WINEPREFIX=${VICTORY_PREFIX:-$state/prefix}
 export WINEDEBUG=${WINEDEBUG:--all}
 export WINEFSYNC=${WINEFSYNC:-1}
 export GLIBC_TUNABLES=${GLIBC_TUNABLES:-glibc.pthread.rseq=0}
