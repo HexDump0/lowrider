@@ -340,7 +340,7 @@ impl<'a> Lower<'a> {
             110,
             &[],
         );
-        self.s.flags |= flags::WAVE_OPS;
+        self.mark_wave_ops();
         let lane = self.begin_guarded(Some(first));
         let storage = self.s.root_uav_handle(crate::emit::SLOT_FAULTS);
         let byte = self.s.m.i32(4 * (crate::emit::MEMORY_FAULTS + word));
