@@ -432,6 +432,8 @@ pub fn run(
         // without it): real speed below 15 frames a second.
         // SAFETY: as above.
         unsafe { victory_loader::game_step::apply_asked(image.base(), size) };
+        // SAFETY: as above.
+        unsafe { victory_loader::call_trace::apply_asked(image.base(), size) };
     }
     // Freed view slots held back from the title's pool until no list in
     // flight names them (VICTORY_SLOT_DEFER, off without it).
