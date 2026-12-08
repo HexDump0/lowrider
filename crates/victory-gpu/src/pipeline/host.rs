@@ -762,7 +762,36 @@ fn emulated_mesh(
 ) -> Option<HostPipeline> {
     let host = host()?;
     let t = ms.translated()?;
-    let Some(emu) = t.host.mesh_emulation.as_ref() else {
+    // The program again with only what the pixel shader reads kept
+    // (`crate::host::mesh_prune`), when its bindings are the same.
+    let pruned = crate::host::mesh_prune()
+        .then(|| {
+            victory_shader::emit::mesh_outputs_read(
+                &ms.container,
+                ps.map(|ps| ps.container.as_slice()),
+            )
+        })
+        .flatten()
+        .and_then(|keep| match crate::shader_cache::host_shader_keeping(&ms.container, keep) {
+            Ok(s) if same_bindings(&s, &t.host) => Some(s),
+            Ok(_) => {
+                tracing::warn!(
+                    hash = %ms.hash,
+                    "a pruned emulated mesh program binds otherwise: kept whole"
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!(
+                    hash = %ms.hash,
+                    error = %e,
+                    "a pruned emulated mesh program does not translate: kept whole"
+                );
+                None
+            }
+        });
+    let cs_host = pruned.as_ref().unwrap_or(&t.host);
+    let Some(emu) = cs_host.mesh_emulation.as_ref() else {
         return refuse("an emulated mesh program without its vertex shader", shaders);
     };
     let Some(g) = g else {
@@ -802,8 +831,8 @@ fn emulated_mesh(
     };
     drop(ranges);
     let cs_code = D3D12_SHADER_BYTECODE {
-        pShaderBytecode: t.host.dxil.as_ptr().cast(),
-        BytecodeLength: t.host.dxil.len(),
+        pShaderBytecode: cs_host.dxil.as_ptr().cast(),
+        BytecodeLength: cs_host.dxil.len(),
     };
     let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: a borrowed pointer the description never releases.
@@ -965,6 +994,22 @@ fn emulated_mesh(
         rects: false,
         state,
     })
+}
+
+/// Whether two translations of one program bind the same (the root
+/// signature is made from the first).
+fn same_bindings(
+    a: &victory_shader::emit::HostShader,
+    b: &victory_shader::emit::HostShader,
+) -> bool {
+    a.user_data == b.user_data
+        && a.samplers == b.samplers
+        && a.static_samplers == b.static_samplers
+        && a.root_cbvs == b.root_cbvs
+        && a.root_srvs == b.root_srvs
+        && a.root_uavs == b.root_uavs
+        && a.root_indexed_views == b.root_indexed_views
+        && a.half_views == b.half_views
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.

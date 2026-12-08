@@ -4178,6 +4178,24 @@ pub(crate) fn mesh_indexed() -> bool {
     })
 }
 
+/// Whether an emulated mesh pipeline's compute half stores only the vertex
+/// output components its pixel shader reads (`VICTORY_MESH_PRUNE=1`; the
+/// position alone without one): a translation of the mesh program for each
+/// such set (`victory_shader::emit::mesh_outputs_read`), kept in the shader
+/// cache. Part of the warm's fingerprint.
+pub(crate) fn mesh_prune() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = victory_shader::emit::emulate_mesh()
+            && std::env::var_os("VICTORY_MESH_PRUNE").is_some_and(|v| v == "1");
+        tracing::info!(
+            on,
+            "emulated mesh outputs pruned to what the pixel shader reads (VICTORY_MESH_PRUNE)"
+        );
+        on
+    })
+}
+
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for MeshEmuBuffers {}
 // SAFETY: as above.

@@ -632,6 +632,9 @@ pub fn fingerprint() -> String {
         if let Some(id) = super::library::native_id() {
             h.update(&id);
         }
+        if crate::host::mesh_prune() {
+            h.update(b"emulated mesh outputs pruned");
+        }
         h.update(b"native D3D12 descriptor ABI");
         h.update(&DESCRIPTOR_ABI.to_le_bytes());
         h.update(&[

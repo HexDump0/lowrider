@@ -210,6 +210,25 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     }
 }
 
+/// [`host_shader`] of a mesh program whose emulated compute half keeps only
+/// the vertex output components in `keep`
+/// (`victory_shader::emit::translate_mesh_keeping`): an entry of its own.
+pub(crate) fn host_shader_keeping(container: &[u8], keep: u128) -> Result<HostShader, String> {
+    let translate = move |c: &[u8]| {
+        victory_shader::emit::translate_mesh_keeping(c, keep).map_err(|e| e.to_string())
+    };
+    match CACHE.get() {
+        Some(cache) => {
+            let build = blake3::derive_key(
+                &format!("victory mesh outputs kept 1 {keep:032x}"),
+                &build(),
+            );
+            cached(cache, &build, container, translate)
+        }
+        None => translate(container),
+    }
+}
+
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. `ran` tells a miss from a hit.
 struct Translate<'a, F> {

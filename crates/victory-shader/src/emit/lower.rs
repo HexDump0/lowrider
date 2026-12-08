@@ -574,8 +574,8 @@ fn mesh_emu_vs_with(
         vec![input("SV_VertexID", 1, 0), input("SV_InstanceID", 2, 1)]
     };
     let rows = outputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
-    // (output id, record dword, float, position, per-primitive)
-    let mut reads: Vec<(u32, u32, bool, bool, bool)> = Vec::new();
+    // (output id, record dword (`None`: not kept, 0), float, position, per-primitive)
+    let mut reads: Vec<(u32, Option<u32>, bool, bool, bool)> = Vec::new();
     for (primitive, list) in [(false, outputs), (true, prims)] {
         let mut list: Vec<SigElement> = list.into_iter().filter(|e| e.row.is_some()).collect();
         list.sort_by_key(|e| (e.row, e.col));
@@ -589,7 +589,13 @@ fn mesh_emu_vs_with(
             }
             let id = s.outputs.len() as u32;
             for c in 0..u32::from(el.cols) {
-                reads.push((id, row * 4 + u32::from(el.col) + c, el.comp == 9, el.kind == 3, primitive));
+                let at = row * 4 + u32::from(el.col) + c;
+                let at = if primitive {
+                    Some(at)
+                } else {
+                    emu.vertex_at.get(at as usize).copied().flatten()
+                };
+                reads.push((id, at, el.comp == 9, el.kind == 3, primitive));
             }
             s.outputs.push(el);
         }
@@ -616,10 +622,15 @@ fn mesh_emu_vs_with(
         let (mask, align) = (s.m.i8(1), s.m.i32(4));
         let mut cols: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
         for (id, dword, float, _position, _primitive) in reads {
-            let at = s.m.i32(dword * 4);
-            let at = s.m.bin(b, Bin::Add, vat, at);
-            let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[srv, at, iu, mask, align]);
-            let f = s.m.extract(b, r, 0);
+            let f = match dword {
+                Some(dword) => {
+                    let at = s.m.i32(dword * 4);
+                    let at = s.m.bin(b, Bin::Add, vat, at);
+                    let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[srv, at, iu, mask, align]);
+                    s.m.extract(b, r, 0)
+                }
+                None => s.m.f32(0),
+            };
             let col = cols.entry(id).or_insert(0);
             let ch = s.m.i8(*col);
             *col += 1;
@@ -681,9 +692,14 @@ fn mesh_emu_vs_with(
     let nan = s.m.i32(0x7FC0_0000);
     let mut cols: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
     for (id, dword, float, position, primitive) in reads {
-        let at = s.m.i32(dword * 4);
-        let at = s.m.bin(b, Bin::Add, if primitive { pat } else { vat }, at);
-        let mut x = load(&mut s, at);
+        let mut x = match dword {
+            Some(dword) => {
+                let at = s.m.i32(dword * 4);
+                let at = s.m.bin(b, Bin::Add, if primitive { pat } else { vat }, at);
+                load(&mut s, at)
+            }
+            None => z,
+        };
         if position {
             x = s.m.select(b, culled, nan, x);
         }
@@ -798,7 +814,13 @@ fn export_format_fits(
 /// finds its slot: 0 by its group id, 1 by a counter (`u1`, dword 1) that
 /// every group of an indirect execution takes one from.
 struct MeshEmuState {
+    /// Dwords a vertex record holds: the kept components
+    /// ([`with_mesh_keep`]), all of every output row without a keep set.
     vertex_dwords: u32,
+    /// Where vertex output component `row * 4 + col` is in the record; `None`:
+    /// not kept, neither stored by the compute half nor read by the vertex
+    /// shader (which outputs 0 for it).
+    vertex_at: Vec<Option<u32>>,
     prim_dwords: u32,
     verts_offset: u32,
     prims_offset: u32,
@@ -2467,6 +2489,26 @@ thread_local! {
     static FIRST_HALF_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// The vertex output components an emulated mesh program keeps
+    /// ([`with_mesh_keep`]).
+    static MESH_KEEP: std::cell::Cell<Option<u128>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `translate` with an emulated mesh program's compute half storing
+/// only the vertex output components in `keep` (bit `row * 4 + col`; rows
+/// from 32 on are always kept), packed in that order into a smaller record:
+/// the ones its pixel stage reads ([`super::mesh_outputs_read`]). What only
+/// fed the others is then dead code the host's compiler drops. The vertex
+/// shader keeps every output, 0 in those not kept, so the stages link as
+/// before.
+pub fn with_mesh_keep<R>(keep: u128, translate: impl FnOnce() -> R) -> R {
+    let before = MESH_KEEP.replace(Some(keep));
+    let result = translate();
+    MESH_KEEP.set(before);
+    result
+}
+
 /// Runs `translate` with first halves of interpolations evaluated as the
 /// pair they start: the translation of a program refused with
 /// [`FIRST_HALF`].
@@ -3018,7 +3060,15 @@ impl<'a> Lower<'a> {
                 let vectors = |els: &[SigElement]| {
                     els.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0)
                 };
-                let vertex_dwords = vectors(&x.outputs) * 4;
+                let keep = MESH_KEEP.get();
+                let mut vertex_at = vec![None; vectors(&x.outputs) as usize * 4];
+                let mut vertex_dwords = 0;
+                for (n, at) in vertex_at.iter_mut().enumerate() {
+                    if keep.is_none_or(|k| n >= 128 || k >> n & 1 != 0) {
+                        *at = Some(vertex_dwords);
+                        vertex_dwords += 1;
+                    }
+                }
                 let prim_dwords = vectors(&x.prims) * 4;
                 let verts_offset = 4 * ms.max_primitives;
                 let prims_offset = verts_offset + 4 * ms.max_vertices * vertex_dwords;
@@ -3038,6 +3088,7 @@ impl<'a> Lower<'a> {
                 let f = s.m.bool(false);
                 mesh_emu = Some(MeshEmuState {
                     vertex_dwords,
+                    vertex_at,
                     prim_dwords,
                     verts_offset,
                     prims_offset,
@@ -19472,11 +19523,21 @@ impl<'a> Lower<'a> {
                 };
                 let (out_uav, group_base) = (emu.out_uav, emu.group_base);
                 let Some(row) = row else { continue };
+                let at = row * 4 + u32::from(el_col + col);
+                let at = if primitive {
+                    at
+                } else {
+                    // (A component the pixel stage does not read: not stored.)
+                    match emu.vertex_at.get(at as usize) {
+                        Some(&Some(at)) => at,
+                        _ => continue,
+                    }
+                };
                 let flat = self.mesh_thread();
                 let c = self.cur;
                 let dwords = self.s.m.i32(dwords);
                 let record = self.s.m.bin(c, Bin::Mul, flat, dwords);
-                let dword = self.s.m.i32(row * 4 + u32::from(el_col + col));
+                let dword = self.s.m.i32(at);
                 let dword = self.s.m.bin(c, Bin::Add, record, dword);
                 let k2 = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, dword, k2);

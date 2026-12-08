@@ -133,7 +133,7 @@ pub use lower::{
     DEAD_MARK, DEAD_MARKS, emulate_mesh, host_bvh, host_settings, quad_guard_on, set_emulate_mesh,
     host_min_wave, set_host_bvh, set_host_gcn_legacy, set_host_max_wave, set_host_min_wave,
     set_host_rdna,
-    set_thread_max_wave,
+    set_thread_max_wave, with_mesh_keep,
 };
 pub use node_probe::{
     NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, bvh64_base_words,
@@ -673,6 +673,74 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
         other => other,
     }
+}
+
+/// [`translate`] of a mesh program whose emulated compute half keeps only
+/// the vertex output components in `keep` ([`mesh_outputs_read`],
+/// `lower::with_mesh_keep`).
+pub fn translate_mesh_keeping(container: &[u8], keep: u128) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_keep(keep, || translate(container))
+}
+
+/// The vertex output components (bit `row * 4 + col` of its `OSG1`) of mesh
+/// program `mesh` that the stages after it read: system values (the
+/// position, clip and cull distances) always, the others as far as pixel
+/// program `ps` reads them (its `ISG1` read masks, matched by semantic), none
+/// without one. `None` when that is all of them, or when either signature
+/// cannot be read or a row is past 31: the plain translation then.
+pub fn mesh_outputs_read(mesh: &[u8], ps: Option<&[u8]>) -> Option<u128> {
+    // (name, index, system value, register, mask, read mask) of each row.
+    fn rows(container: &[u8], fourcc: FourCC) -> Option<Vec<(String, u32, u32, u32, u8, u8)>> {
+        use crate::dxbc::u32_at;
+        let c = Container::parse(container).ok()?;
+        let part = c.part(fourcc)?.data;
+        let count = u32_at(part, 0).ok()? as usize;
+        let base = u32_at(part, 4).ok()? as usize;
+        (0..count.min(256))
+            .map(|i| {
+                let at = base + 32 * i;
+                let name_at = u32_at(part, at + 4).ok()? as usize;
+                let name = part.get(name_at..)?.split(|&b| b == 0).next()?;
+                Some((
+                    String::from_utf8_lossy(name).to_ascii_uppercase(),
+                    u32_at(part, at + 8).ok()?,
+                    u32_at(part, at + 12).ok()?,
+                    u32_at(part, at + 20).ok()?,
+                    *part.get(at + 24)? & 0xF,
+                    *part.get(at + 25)? & 0xF,
+                ))
+            })
+            .collect()
+    }
+    let outputs = rows(mesh, FourCC::OSG1)?;
+    let inputs = match ps {
+        Some(ps) => rows(ps, FourCC::ISG1)?,
+        None => Vec::new(),
+    };
+    let (mut keep, mut all) = (0u128, 0u128);
+    for (name, index, system, row, mask, _) in &outputs {
+        if *row == u32::MAX {
+            continue;
+        }
+        if *row >= 32 {
+            return None;
+        }
+        let shift = row * 4;
+        all |= u128::from(*mask) << shift;
+        if *system != 0 {
+            keep |= u128::from(*mask) << shift;
+            continue;
+        }
+        let first = mask.trailing_zeros();
+        for (n, i, _, _, in_mask, read) in &inputs {
+            if n == name && i == index && *in_mask != 0 {
+                // The read components from the element's first on, placed at the output's.
+                let read = (read >> in_mask.trailing_zeros()) << first & mask;
+                keep |= u128::from(read) << shift;
+            }
+        }
+    }
+    (keep != all).then_some(keep)
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -3015,6 +3083,92 @@ mod tests {
         }
         let native = triangle_mesh(TRIANGLE).unwrap();
         assert!(native.mesh_emulation.is_none());
+    }
+
+    /// A kept set shrinks the vertex record to the kept components, in
+    /// order, and both halves still validate: all kept is the plain
+    /// translation, x and y two dwords a vertex, none no vertex bytes.
+    #[test]
+    fn emulated_mesh_programs_keep_only_the_components_asked() {
+        #[cfg(windows)]
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        )
+        .ok();
+        let plain = emulated(|| triangle_mesh(TRIANGLE)).unwrap();
+        for (keep, vertex_bytes) in [(0xF_u128, 16), (0b11, 8), (0, 0)] {
+            let ms = emulated(|| super::lower::with_mesh_keep(keep, || triangle_mesh(TRIANGLE)))
+                .unwrap_or_else(|e| panic!("{keep:#x}: {e}"));
+            let emu = ms.mesh_emulation.as_ref().unwrap();
+            assert_eq!(emu.group_stride_bytes, 4 * 32 + vertex_bytes * 32, "{keep:#x}");
+            if keep == 0xF {
+                assert_eq!(ms, plain);
+            }
+            #[cfg(windows)]
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut ms.dxil.clone())
+                    .unwrap_or_else(|e| panic!("{keep:#x}, compute half: {e}"));
+                v.validate(&mut emu.vs_dxil.clone())
+                    .unwrap_or_else(|e| panic!("{keep:#x}, vertex shader: {e}"));
+                if let Some(vs) = &emu.vs_indexed_dxil {
+                    v.validate(&mut vs.clone())
+                        .unwrap_or_else(|e| panic!("{keep:#x}, indexed vertex shader: {e}"));
+                }
+            }
+        }
+    }
+
+    /// What a mesh program keeps for a pixel program: system values, and of
+    /// the others the components the pixel program reads, matched by
+    /// semantic and moved to the output's columns; nothing more without one,
+    /// and `None` when that is everything.
+    #[test]
+    fn mesh_outputs_read_follows_the_pixel_reads() {
+        let el = |name: &str, index, kind, row, col, cols, usage| SigElement {
+            name: String::from(name),
+            index,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col,
+            cols,
+            usage,
+            half: false,
+        };
+        let mesh = crate::dxbc::build(&[(
+            FourCC::OSG1,
+            &container::signature(
+                &[
+                    el("SV_Position", 0, 3, 0, 0, 4, 0xF),
+                    el("TEXCOORD", 0, 0, 1, 0, 4, 0xF),
+                    el("TEXCOORD", 1, 0, 2, 0, 2, 0b11),
+                    el("COLOR", 0, 0, 2, 2, 2, 0b11),
+                ],
+                false,
+            ),
+        )]);
+        let ps = |inputs: &[SigElement]| {
+            crate::dxbc::build(&[(FourCC::ISG1, &container::signature(inputs, true))])
+        };
+        // x and y of TEXCOORD0, the second of COLOR0 (at the pixel program's
+        // columns 0 and 1, the mesh program's 2 and 3); TEXCOORD1 not read.
+        let some = ps(&[
+            el("SV_Position", 0, 3, 0, 0, 4, 0),
+            el("texcoord", 0, 0, 1, 0, 4, 0b0011),
+            el("COLOR", 0, 0, 2, 0, 2, 0b10),
+        ]);
+        assert_eq!(
+            super::mesh_outputs_read(&mesh, Some(&some)),
+            Some(0xF | 0b11 << 4 | 0b1000 << 8)
+        );
+        assert_eq!(super::mesh_outputs_read(&mesh, None), Some(0xF));
+        let all = ps(&[
+            el("TEXCOORD", 0, 0, 0, 0, 4, 0xF),
+            el("TEXCOORD", 1, 0, 1, 0, 2, 0b11),
+            el("COLOR", 0, 0, 1, 2, 2, 0b11),
+        ]);
+        assert_eq!(super::mesh_outputs_read(&mesh, Some(&all)), None);
     }
 
     /// The emulated triangle mesh program on the host GPU and on WARP: the

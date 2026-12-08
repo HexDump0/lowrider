@@ -639,7 +639,16 @@ fn translate(
     let before: Option<BTreeMap<String, usize>> = dump
         .as_ref()
         .map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
+    // Diagnostics: `VICTORY_MESH_KEEP_TEST=sv` translates mesh programs with
+    // only their system-value outputs kept (a pass without a pixel shader),
+    // `=file:<path>` with the kept set of lines `<hash> <hex mask>` there
+    // (`victory_shader::emit::mesh_outputs_read`), to compare their code.
+    match mesh_keep_test(&hash, &bytes) {
+        Some(keep) => emit::with_mesh_keep(keep, || {
+            translate_programs(&container, programs, &example, t, checks)
+        }),
+        None => translate_programs(&container, programs, &example, t, checks),
+    }
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -657,6 +666,30 @@ fn translate(
             }
         }
     }
+}
+
+/// The kept set `VICTORY_MESH_KEEP_TEST` asks for container `bytes`.
+fn mesh_keep_test(hash: &str, bytes: &[u8]) -> Option<u128> {
+    static TEST: std::sync::OnceLock<(bool, std::collections::HashMap<String, u128>)> =
+        std::sync::OnceLock::new();
+    let (sv, masks) = TEST.get_or_init(|| {
+        let v = std::env::var("VICTORY_MESH_KEEP_TEST").unwrap_or_default();
+        let masks = v
+            .strip_prefix("file:")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (h, m) = l.trim().split_once(' ')?;
+                Some((h.to_owned(), u128::from_str_radix(m.trim(), 16).ok()?))
+            })
+            .collect();
+        (v == "sv", masks)
+    });
+    if *sv {
+        return emit::mesh_outputs_read(bytes, None);
+    }
+    masks.get(hash).copied()
 }
 
 fn translate_programs(
