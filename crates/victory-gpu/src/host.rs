@@ -3428,6 +3428,14 @@ pub(crate) fn late_fence_met(fence: usize, value: u64) -> bool {
         .any(|item| matches!(item, Late::Signal(f, v) if *f == fence && *v >= value))
 }
 
+/// [`late_signal`] by a borrowed fence: the caller has not retained it, and
+/// the line here holds its address only, as [`late_signal`] does. (The
+/// queue's line in `crate::queue::behind` retains it while its signal is
+/// queued there; once the signal comes here, the lane's hold is let go.)
+pub(crate) fn late_signal_borrowed(fence: crate::object::This, value: u64) -> bool {
+    late_signal(fence as usize, value)
+}
+
 /// A queue stands at `wait`, which memory does not meet now ([`Flight`]):
 /// whether it is met once the flights in the air have run. A flight's
 /// bottom-of-pipe write of a value that meets it says yes without a wait
