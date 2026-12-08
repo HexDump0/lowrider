@@ -30,10 +30,15 @@ use crate::object::This;
 fn kinds() -> &'static [(u64, u32, u32)] {
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        // The water's four compute-written kinds, and the phone camera's
-        // 960x536 linear RGBA8 photo target.
-        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36,960x536f28";
-        let list = DEFAULT.to_owned();
+        // The water's five compute-written kinds, and the phone camera's
+        // 960x536 linear RGBA8 photo target. The fifth, 64x64 R8G8_UNORM
+        // (format 50), is the flow map of rivers and pools: without it the
+        // player and boats there were pushed one fixed way and could drown
+        // (ReVIctory 001123e, ReTerryDavis/ReVIctory, via lobomfz/VIctory-xmem
+        // fb21a48; GPL-3.0-or-later). `VICTORY_TEXTURE_BACK=<WxHfN,...>`
+        // replaces the list (ReVIctory's switch).
+        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,64x64f50,128x128f36,960x536f28";
+        let list = std::env::var("VICTORY_TEXTURE_BACK").unwrap_or_else(|_| DEFAULT.to_owned());
         let kinds: Vec<(u64, u32, u32)> = list
             .split(',')
             .filter_map(|k| {
@@ -216,6 +221,8 @@ pub(crate) struct Back {
     ticket: Arc<Ticket>,
     /// Title frames presented when it was recorded ([`crate::queue::frames_presented`]).
     frame: u64,
+    /// In-game ticks begun when it was recorded ([`tick_begins`]).
+    tick: u64,
     /// One of the water's kinds (not the phone's photo): counted in [`PENDING`].
     water: bool,
 }
@@ -224,6 +231,7 @@ impl Drop for Back {
     fn drop(&mut self) {
         if self.water {
             pending_done(self.frame);
+            tick_pending_done(self.tick);
         }
     }
 }
@@ -240,6 +248,76 @@ static LAG: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Since the start: title presents held by [`hold_title`], the milliseconds
 /// held, and holds that gave up (the limit).
 static HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// In-game ticks begun ([`tick_begins`]; 0 without the hook).
+static TICKS: AtomicU64 = AtomicU64::new(0);
+/// Water read-backs recorded and not landed (or dropped), by the tick they
+/// were recorded in.
+static TICK_PENDING: Mutex<std::collections::BTreeMap<u64, u32>> =
+    Mutex::new(std::collections::BTreeMap::new());
+static TICK_PENDING_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+/// Since the start: ticks begun, and of them those that began with water
+/// read-backs of 1, 2 and 3 or more ticks before not landed (as found,
+/// before any wait).
+static TICK_LATE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Since the start: ticks held ([`tick_begins`]), the milliseconds held,
+/// and holds that gave up (the limit).
+static TICK_HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn tick_pending_done(tick: u64) {
+    let mut pending = TICK_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = pending.get_mut(&tick) {
+        *n -= 1;
+        if *n == 0 {
+            pending.remove(&tick);
+        }
+    }
+    drop(pending);
+    TICK_PENDING_MOVED.notify_all();
+}
+
+/// At the start of the title's in-game tick (its thread,
+/// `crate::watertick`): counts the water read-backs of earlier ticks not
+/// landed and, with `wait` > 0, waits (at most 250 ms) until those recorded
+/// `wait` ticks before or earlier have.
+pub(crate) fn tick_begins(wait: u64) {
+    let tick = TICKS.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut pending = TICK_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let oldest = |p: &std::collections::BTreeMap<u64, u32>| p.keys().next().copied();
+    TICK_LATE[0].fetch_add(1, Ordering::Relaxed);
+    if let Some(age) = oldest(&pending).map(|t| tick.saturating_sub(t)) {
+        for (i, late) in TICK_LATE[1..].iter().enumerate() {
+            if age > i as u64 {
+                late.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    if wait == 0 {
+        return;
+    }
+    let waits = |p: &std::collections::BTreeMap<u64, u32>| oldest(p).is_some_and(|t| t + wait <= tick);
+    if !waits(&pending) {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let _held = crate::timeline::span("the in-game tick waits for water read-backs");
+    let most = std::time::Duration::from_millis(250);
+    let mut gave_up = false;
+    while waits(&pending) {
+        let Some(left) = most.checked_sub(began.elapsed()) else {
+            gave_up = true;
+            break;
+        };
+        pending = TICK_PENDING_MOVED
+            .wait_timeout(pending, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    drop(pending);
+    TICK_HELD[0].fetch_add(1, Ordering::Relaxed);
+    TICK_HELD[1].fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+    TICK_HELD[2].fetch_add(u64::from(gave_up), Ordering::Relaxed);
+}
 
 fn pending_add(frame: u64) {
     *PENDING
@@ -385,9 +463,15 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
     let frame = crate::queue::frames_presented();
+    let tick = TICKS.load(Ordering::Acquire);
     let water = !(desc.Width == 960 && desc.Height == 536);
     if water {
         pending_add(frame);
+        *TICK_PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(tick)
+            .or_default() += 1;
     }
     Some(Back {
         buffer,
@@ -398,6 +482,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         layout: target.layout,
         ticket: target.ticket,
         frame,
+        tick,
         water,
     })
 }
@@ -546,6 +631,17 @@ fn put(back: &Back) {
             "water read-backs landed so far by title frames presented since they were recorded \
              (0, 1, 2, 3, 4+); title presents held for them (VICTORY_WATER_SYNC)"
         );
+        if TICKS.load(Ordering::Relaxed) != 0 {
+            let late: Vec<u64> = TICK_LATE.iter().map(|l| l.load(Ordering::Relaxed)).collect();
+            tracing::info!(
+                ?late,
+                held = TICK_HELD[0].load(Ordering::Relaxed),
+                held_ms = TICK_HELD[1].load(Ordering::Relaxed),
+                gave_up = TICK_HELD[2].load(Ordering::Relaxed),
+                "water read-backs at the in-game tick: ticks begun, and of them with read-backs of \
+                 1, 2, 3+ ticks before not landed; ticks held (VICTORY_WATER_SYNC_TICK)"
+            );
+        }
     }
 }
 

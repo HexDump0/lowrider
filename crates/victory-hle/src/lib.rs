@@ -39,6 +39,9 @@ pub use victory_gpu::um::require as require_unified_memory;
 /// Freed view slots held back from the title's pool (`VICTORY_SLOT_DEFER`).
 #[cfg(windows)]
 pub use victory_gpu::slotfree;
+/// The water's read-backs at the in-game tick (`VICTORY_WATER_SYNC_TICK`).
+#[cfg(windows)]
+pub use victory_gpu::watertick;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

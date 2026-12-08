@@ -445,6 +445,18 @@ pub fn run(
             victory_hle::slotfree::placed(push, frames);
         }
     }
+    // The water's read-backs measured, and waited for, where the title's
+    // update starts (VICTORY_WATER_SYNC_TICK, off without it).
+    #[cfg(windows)]
+    if execute && victory_hle::watertick::asked().is_some() {
+        let size = image.info().size_of_image as usize;
+        let handler = victory_hle::watertick::ingame_tick as *const () as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet; the
+        // handler is a function of ours.
+        if let Ok(original) = unsafe { victory_loader::ingame_tick::place(image.base(), size, handler) } {
+            victory_hle::watertick::placed(original);
+        }
+    }
     // The title's LOD and culling settings (VICTORY_LOD_SCALE,
     // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
     #[cfg(windows)]

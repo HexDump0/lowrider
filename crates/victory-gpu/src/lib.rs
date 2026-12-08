@@ -129,6 +129,8 @@ mod records;
 #[cfg(windows)]
 pub mod slotfree;
 #[cfg(windows)]
+pub mod watertick;
+#[cfg(windows)]
 pub mod um;
 
 #[cfg(windows)]
