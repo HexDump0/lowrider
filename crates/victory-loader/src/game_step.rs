@@ -47,6 +47,40 @@ pub fn asked_ms() -> Option<u32> {
     ms
 }
 
+/// `VICTORY_GAME_STEP_KEY_MS`: the step F8 switches to, 20-1000 ms.
+fn key_ms() -> Option<u32> {
+    let ms = std::env::var("VICTORY_GAME_STEP_KEY_MS").ok()?.trim().parse::<u32>().ok()?;
+    (20..=1000).contains(&ms).then_some(ms)
+}
+
+/// A float of ours within reach of the loads near `at`, set to `ms`, and a
+/// thread switching it between `ms` and `other` on F8; where it is.
+fn own_step(at: usize, ms: u32, other: u32) -> Option<usize> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let place = crate::console_insn::near(at)?;
+    // SAFETY: fresh committed memory of ours, aligned, never freed.
+    let step: &'static AtomicU32 = unsafe { &*(place as *const AtomicU32) };
+    let set = |ms: u32| step.store((ms as f32 / 1000.0).to_bits(), Ordering::Relaxed);
+    set(ms);
+    std::thread::spawn(move || {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
+        let (mut now, mut was) = (ms, false);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            // SAFETY: plain key state query.
+            let down = unsafe { GetAsyncKeyState(i32::from(VK_F8)) } < 0;
+            if down && !was {
+                now = if now == ms { other } else { ms };
+                set(now);
+                tracing::info!(ms = now, "game step: F8 switched the longest step");
+                println!("game step: F8 -> longest simulation step {now} ms");
+            }
+            was = down;
+        }
+    });
+    Some(place)
+}
+
 /// The new displacement of a load at `at` (an image offset) to `target`.
 fn displacement(at: usize, target: usize) -> Option<i32> {
     i32::try_from(target as i64 - (at as i64 + 8)).ok()
@@ -86,6 +120,10 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
                 return None;
             }
         }
+        let target = match key_ms() {
+            Some(other) => own_step(base + LOADS[0].0, ms, other)? - base,
+            None => target,
+        };
         for &(at, _) in &LOADS {
             let disp = displacement(at, target)?.to_le_bytes();
             // SAFETY: the title's code, which nothing runs yet: the load's
