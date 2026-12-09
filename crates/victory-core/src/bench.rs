@@ -67,6 +67,26 @@ pub fn note_world() {
     }
 }
 
+/// Frames presented in a row that drew the world ([`note_frame`]).
+static WORLD_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A frame was presented with `draws` draws: one more in a row that drew the
+/// world (500 draws or more), or the row ends (a loading or start screen
+/// draws a handful).
+pub fn note_frame(draws: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if draws >= 500 {
+        let _ = WORLD_FRAMES.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1));
+    } else {
+        WORLD_FRAMES.store(0, Relaxed);
+    }
+}
+
+/// How many frames in a row drew the world, up to now.
+pub fn world_frames() -> u32 {
+    WORLD_FRAMES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether a benchmark or a first run holds Enter down now (or [`auto_enter`]).
 pub fn presses_enter() -> bool {
     static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();

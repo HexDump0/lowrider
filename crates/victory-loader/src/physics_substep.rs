@@ -18,7 +18,12 @@
 //!
 //! Here that call goes to [`simulate`], which calls the title's function
 //! `n` times with `step / n`, `n` the fewest steps no longer than asked (at
-//! most 8). While it does, the step copy says the step being run (with
+//! most 8), but only once the world has been drawn for [`SETTLED`] frames in
+//! a row: on the start and loading screens the simulation runs as the title
+//! runs it. (Cut there too, the first load never ended: the screen stayed
+//! black after the title's start screen, with nothing more streamed. Objects
+//! stamp themselves with the simulation's frame numbers, +0x6d82780 and
+//! +0x9dd71a8, which then move two a frame [inference: what waits on them].) While it does, the step copy says the step being run (with
 //! `VICTORY_PHYSICS_SUBSTEP_COPY=0`: not), and with
 //! `VICTORY_PHYSICS_SUBSTEP_GLOBAL=1` the frame step and its rate too (other
 //! threads read those meanwhile; off by default). Every call's bytes and
@@ -43,6 +48,8 @@ const FRAME_STEP: usize = 0xabb_ef4c;
 const FRAME_RATE: usize = 0xabb_ef54;
 /// The most steps a frame is cut into.
 const MOST: u32 = 8;
+/// Frames in a row that drew the world before steps are cut.
+const SETTLED: u32 = 30;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The longest step, seconds (f32 bits).
@@ -53,6 +60,8 @@ static GLOBAL: AtomicBool = AtomicBool::new(false);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static CUT: AtomicU64 = AtomicU64::new(0);
 static STEPS: AtomicU64 = AtomicU64::new(0);
+/// Whether the last frame was cut (said when it changes).
+static CUTTING: AtomicBool = AtomicBool::new(false);
 
 /// `VICTORY_PHYSICS_SUBSTEP_MS`: the longest physics step, 20-67 ms.
 fn asked_ms() -> Option<u32> {
@@ -92,7 +101,15 @@ extern "system" fn simulate(step: f32) {
     // xmm0, the world it loads itself).
     let run: extern "system" fn(f32) = unsafe { std::mem::transmute(base + SIMULATE) };
     let longest = f32::from_bits(LONGEST.load(Ordering::Relaxed));
-    let n = steps(step, longest);
+    let in_world = victory_core::bench::world_frames() >= SETTLED;
+    let n = if in_world { steps(step, longest) } else { 1 };
+    if CUTTING.swap(in_world, Ordering::Relaxed) != in_world {
+        tracing::info!(
+            in_world,
+            "physics substeps: {}",
+            if in_world { "on (the world is drawn)" } else { "off (start or loading screen)" }
+        );
+    }
     let frames = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 {
         run(step);
