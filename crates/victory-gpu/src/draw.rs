@@ -497,6 +497,10 @@ pub(crate) struct State {
     depth_state: u32,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
+    /// The topology the host list has (0: not known), so that setting the
+    /// one it has is skipped (as larp's #1557 does: an emulated mesh draw
+    /// sets triangle lists and the title's topology back after each draw).
+    host_topology: i32,
     /// What the title set that goes straight onto the host list, kept for
     /// the host list that continues this one after a cut ([`State::replay`]):
     /// whether a topology was set, the render target and depth handles, the
@@ -1511,12 +1515,13 @@ impl State {
                 4
             }
             t => t,
-        };
+        } as i32;
+        if self.host_topology == host {
+            return;
+        }
+        self.host_topology = host;
         // SAFETY: an open list.
-        unsafe {
-            list.list
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-        };
+        unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host)) };
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -1725,23 +1730,42 @@ impl State {
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
+        // The kept values are the host list's (set at once, given again by
+        // `replay`, cleared by `reset`): the same again is skipped (larp #1557).
+        if !viewports.is_empty() && self.viewports.as_slice() == viewports {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if !rects.is_empty() && self.scissors.as_slice() == rects {
+            return;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        let same = |a: &[f32; 4], b: &[f32; 4]| {
+            a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        if let (Some(had), Some(now)) = (&self.blend, factor)
+            && same(had, now)
+        {
+            return;
+        }
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.stencil == Some(reference) {
+            return;
+        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
@@ -1771,6 +1795,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.host_topology = 0;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -5618,7 +5643,10 @@ impl State {
                 // SAFETY: an open list with the draw half bound.
                 unsafe {
                     l.SetGraphicsRootShaderResourceView(emu.vs_param, out_gpu);
-                    l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                    if self.host_topology != 4 {
+                        l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                        self.host_topology = 4;
+                    }
                     if emu.indexed {
                         self.emulated_indices(list, emu, out_gpu + u64::from(index_base), chunk);
                         l.DrawIndexedInstanced(chunk * emu.indices(), 1, 0, 0, 0);
@@ -5806,7 +5834,10 @@ impl State {
             // SAFETY: an open list with the draw half bound.
             unsafe {
                 l.SetGraphicsRootShaderResourceView(emu.vs_param, bufs.out_gpu);
-                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                if self.host_topology != 4 {
+                    l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                    self.host_topology = 4;
+                }
                 l.ExecuteIndirect(&draw, 1, &bufs.meta, 0, None, 0);
             }
         }
@@ -5952,7 +5983,10 @@ impl State {
             // SAFETY: an open list with the draw half bound.
             unsafe {
                 l.SetGraphicsRootShaderResourceView(emu.vs_param, bufs.out_gpu);
-                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                if self.host_topology != 4 {
+                    l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                    self.host_topology = 4;
+                }
                 match indexed_draw {
                     Some(sig) => {
                         self.emulated_indices(
@@ -6177,7 +6211,10 @@ impl State {
                     // and the output live as long as the process.
                     unsafe {
                         l.SetGraphicsRootShaderResourceView(emu.vs_param, held.out_gpu);
-                        l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                        if self.host_topology != 4 {
+                            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                            self.host_topology = 4;
+                        }
                         if let Some(groups) = held.direct {
                             if emu.indexed {
                                 self.emulated_indices(
