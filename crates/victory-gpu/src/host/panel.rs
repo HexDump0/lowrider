@@ -91,8 +91,8 @@ fn menu_size(rows: usize) -> (u32, u32) {
 
 /// Layout size in units. One unit is a sixth of a regular-font character's
 /// width on both axes, so the panel always scales evenly.
-const FULL_SIZE: (u32, u32) = (660, 216);
-const COMPACT_SIZE: (u32, u32) = (420, 66);
+const FULL_SIZE: (u32, u32) = (560, 98);
+const COMPACT_SIZE: (u32, u32) = (330, 46);
 /// Gap to both screen edges of whichever corner the panel sits in.
 const MARGIN: i32 = 12;
 /// Character width in pixels, the panel's size, from smallest to largest.
@@ -501,26 +501,12 @@ const COL_GREEN: COLORREF = rgb(92, 222, 130);
 const COL_AMBER: COLORREF = rgb(240, 190, 78);
 const COL_RED: COLORREF = rgb(236, 86, 86);
 const COL_CYAN: COLORREF = rgb(104, 206, 244);
-
-fn fps_col(fps: f64) -> COLORREF {
-    if fps >= 29.0 {
-        COL_GREEN
-    } else if fps >= 20.0 {
-        COL_AMBER
-    } else {
-        COL_RED
-    }
-}
-
-fn ms_col(ms: f64) -> COLORREF {
-    if ms <= 34.5 {
-        COL_GREEN
-    } else if ms <= 52.0 {
-        COL_AMBER
-    } else {
-        COL_RED
-    }
-}
+/// Graph bars of ordinary frames, and the footer's quiet text.
+const COL_BAR: COLORREF = rgb(118, 160, 206);
+const COL_FAINT: COLORREF = rgb(104, 112, 128);
+/// The graph's guides, and the empty part of a meter.
+const COL_GUIDE: COLORREF = rgb(188, 196, 212);
+const COL_METER: COLORREF = rgb(46, 51, 64);
 
 fn pct_col(pct: f64, warn: f64, crit: f64) -> COLORREF {
     if pct >= crit {
@@ -628,90 +614,6 @@ fn system_ram() -> (u64, u64, u64, u32) {
     )
 }
 
-fn gpu_name(host: &Host) -> String {
-    let Some(adapter) = host.adapter.as_ref() else {
-        return "Host D3D12 GPU".to_owned();
-    };
-    // SAFETY: plain DXGI descriptor query.
-    let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-        return "Host D3D12 GPU".to_owned();
-    };
-    let end = desc
-        .Description
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(desc.Description.len());
-    let name = String::from_utf16_lossy(&desc.Description[..end])
-        .trim()
-        .to_owned();
-    if name.is_empty() {
-        "Host D3D12 GPU".to_owned()
-    } else {
-        name
-    }
-}
-
-/// The CPU's brand string (CPUID leaves `0x8000_0002..=4`), without the
-/// trademark marks, ` Processor` and Intel's ` CPU @ <clock>` tail.
-fn cpu_name() -> &'static str {
-    static NAME: OnceLock<String> = OnceLock::new();
-    NAME.get_or_init(|| {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::__cpuid;
-            #[allow(unused_unsafe)]
-            // SAFETY: CPUID exists on every x86-64 CPU.
-            let max = unsafe { __cpuid(0x8000_0000) }.eax;
-            if max >= 0x8000_0004 {
-                let mut bytes = Vec::with_capacity(48);
-                for leaf in 0x8000_0002u32..=0x8000_0004 {
-                    #[allow(unused_unsafe)]
-                    // SAFETY: leaf checked against the highest extended leaf.
-                    let r = unsafe { __cpuid(leaf) };
-                    for reg in [r.eax, r.ebx, r.ecx, r.edx] {
-                        bytes.extend_from_slice(&reg.to_le_bytes());
-                    }
-                }
-                let raw = String::from_utf8_lossy(&bytes).replace('\0', " ");
-                let mut name = raw
-                    .replace("(R)", "")
-                    .replace("(TM)", "")
-                    .replace("(tm)", "");
-                if let Some(at) = name.find(" CPU @") {
-                    name.truncate(at);
-                }
-                let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-                let name = name.strip_suffix(" Processor").unwrap_or(&name).to_owned();
-                if !name.is_empty() {
-                    return name;
-                }
-            }
-        }
-        "Unknown CPU".to_owned()
-    })
-}
-
-/// `AMD Ryzen 7 9800X3D 8-Core` -> `AMD Ryzen 7 9800X3D` (compact line).
-fn short_cpu(name: &str) -> &str {
-    match name.rsplit_once(' ') {
-        Some((head, last)) if last.ends_with("-Core") => head,
-        _ => name,
-    }
-}
-
-/// `AMD Radeon RX 9070 XT (RADV GFX1201)` -> `RX 9070 XT (RADV GFX1201)`.
-fn short_gpu(name: &str) -> &str {
-    [
-        "AMD Radeon ",
-        "NVIDIA GeForce ",
-        "Intel Arc ",
-        "Intel(R) Arc(TM) ",
-    ]
-    .iter()
-    .find_map(|p| name.strip_prefix(p))
-    .unwrap_or(name)
-}
-
 /// A counter that stays within six characters: `21914`, `148k`, `12.8M`.
 fn count(n: u64) -> String {
     if n < 100_000 {
@@ -727,7 +629,6 @@ fn count(n: u64) -> String {
 struct Upscaler {
     scale: f32,
     name: &'static str,
-    short: &'static str,
 }
 
 impl Upscaler {
@@ -747,17 +648,16 @@ fn upscaler() -> &'static Upscaler {
     IT.get_or_init(|| {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase());
 
-        let (label, short_label) = crate::external::upscaler_label();
-        let fsr = |scale, tier, short_tier| Upscaler {
+        let (label, _) = crate::external::upscaler_label();
+        let fsr = |scale, tier| Upscaler {
             scale,
             name: Box::leak(format!("{label} {tier}").into_boxed_str()),
-            short: Box::leak(format!("{short_label} {short_tier}").into_boxed_str()),
         };
 
         match var("VICTORY_FSR_4K").as_deref() {
-            Some("quality") => fsr(2.0 / 3.0, "Quality", "Q"),
-            Some("balanced") => fsr(1.0 / 1.7, "Balanced", "B"),
-            Some("performance") => fsr(0.5, "Performance", "P"),
+            Some("quality") => fsr(2.0 / 3.0, "Quality"),
+            Some("balanced") => fsr(1.0 / 1.7, "Balanced"),
+            Some("performance") => fsr(0.5, "Performance"),
             _ => {
                 let host = var("VICTORY_FSR_HOST").as_deref() == Some("1");
                 Upscaler {
@@ -766,7 +666,6 @@ fn upscaler() -> &'static Upscaler {
                         .filter(|s| (0.5..=1.0).contains(s))
                         .unwrap_or(2.0 / 3.0),
                     name: if host { label } else { "Built in" },
-                    short: if host { short_label } else { "Built in" },
                 }
             }
         }
@@ -822,35 +721,15 @@ struct Snapshot {
     render_size: [u32; 2],
     upscaler: &'static Upscaler,
     mode_tag: String,
-    proc_cpu_pct: f64,
     proc_cores: f64,
     sys_cpu_pct: f64,
     c: [f64; COUNTERS],
     dropped: u64,
-    overlay_us: f64,
-    adapter: String,
-    cpu: &'static str,
     vram_used: u64,
     vram_budget: u64,
-    shared_used: u64,
-    vram_rt: u64,
-    vram_tex: u64,
-    vram_buf: u64,
-    vram_bvh: u64,
-    tex_alive_n: u64,
     tex_q_due: u64,
-    tex_q_wait: u64,
-    tex_staging: u64,
-    host_lists_alive: u64,
-    um_ram: u64,
-    um_vram: u64,
-    um_inplace: u64,
-    um_refused: u64,
-    private_bytes: u64,
-    working_bytes: u64,
     sys_total: u64,
     sys_avail: u64,
-    commit_left: u64,
     mem_load_pct: u32,
     bars_ms: Vec<f32>,
 }
@@ -865,6 +744,7 @@ struct GdiSurface {
     dc: HDC,
     bmp: HBITMAP,
     old_bmp: HGDIOBJ,
+    font_big: HFONT,
     font_head: HFONT,
     font_bold: HFONT,
     font_reg: HFONT,
@@ -879,6 +759,7 @@ impl Drop for GdiSurface {
         // SAFETY: resources created by `GdiSurface::new`.
         unsafe {
             let _ = SelectObject(self.dc, self.old_bmp);
+            let _ = DeleteObject(self.font_big.into());
             let _ = DeleteObject(self.font_head.into());
             let _ = DeleteObject(self.font_bold.into());
             let _ = DeleteObject(self.font_reg.into());
@@ -955,9 +836,6 @@ fn font_for_advance(dc: HDC, face: PCWSTR, advance: i32) -> (HFONT, i32, i32) {
     tried.expect("one font was made")
 }
 
-/// Head box width in units: fits "999.9 FPS  9999.9 ms" in the head font.
-const HEAD_W: i32 = 156;
-const BADGE_X: i32 = 171;
 
 impl GdiSurface {
     fn new(wide: u32, tall: u32, advance: i32) -> Option<Self> {
@@ -971,9 +849,11 @@ impl GdiSurface {
             let (font_reg, em, ten_chars) = font_for_advance(dc, face, advance);
             let font_bold = make_font(em, FW_BOLD.0 as i32, face);
             let font_head = make_font((em * 6 + 2) / 5, FW_BOLD.0 as i32, face);
+            let font_big = make_font((em * 23 + 5) / 10, FW_BOLD.0 as i32, face);
             let unit = |v: u32| ((v as i32 * ten_chars * 2 + 60).div_euclid(120)) as u32;
             let (w, h) = (unit(wide), unit(tall));
             let free = || {
+                let _ = DeleteObject(font_big.into());
                 let _ = DeleteObject(font_head.into());
                 let _ = DeleteObject(font_bold.into());
                 let _ = DeleteObject(font_reg.into());
@@ -1012,6 +892,7 @@ impl GdiSurface {
                 dc,
                 bmp,
                 old_bmp,
+                font_big,
                 font_head,
                 font_bold,
                 font_reg,
@@ -1073,7 +954,7 @@ impl GdiSurface {
                 left,
                 top: self.px(y),
                 right: left + avail,
-                bottom: self.px(y + 20),
+                bottom: self.px(y + 48),
             };
             DrawTextW(
                 self.dc,
@@ -1087,58 +968,92 @@ impl GdiSurface {
         (drawn * 60 + self.ten_chars - 1) / self.ten_chars
     }
 
-    fn section(&self, x: i32, y: i32, col_w: i32, title: &str) {
-        let mid_y = y + 5;
-        self.fill_rect(x, mid_y, x + 6, mid_y + 1, COL_RULE);
-        let used = self.text(self.font_bold, x + 9, y, col_w - 11, title, COL_TEXT);
-        let after = x + 9 + used + 4;
-        if after < x + col_w - 3 {
-            self.fill_rect(after, mid_y, x + col_w - 3, mid_y + 1, COL_RULE);
-        }
-    }
-
-    /// Label (12 characters) and value (the rest of the column, 22
-    /// characters at the full panel's 210-unit columns).
-    fn kv(&self, x: i32, y: i32, col_w: i32, label: &str, val: &str, col: COLORREF) {
-        let val_x = x + 75;
-        self.text(self.font_reg, x + 3, y, 70, label, COL_DIM);
-        self.text(
-            self.font_reg,
-            val_x,
-            y,
-            (x + col_w - val_x - 2).max(20),
-            val,
-            col,
-        );
-    }
-
-    fn graph(&self, s: &Snapshot, gx: i32, gy: i32, bars_max: usize, gh: i32) -> i32 {
-        let gw = (bars_max as i32) * 3;
+    /// The frame-time graph in `[gx, gx + gw) x [gy, gy + gh)`: one bar per
+    /// frame (newest at the right), its height the frame's time on a scale
+    /// that fits the recent frames, with guides at 30 and 10 frames a second.
+    /// Bars are coloured by how far a frame strays from the median, not by an
+    /// absolute target: a steady 9 fps reads calm, a hitch stands out.
+    fn graph(&self, s: &Snapshot, gx: i32, gy: i32, gw: i32, gh: i32, labels: bool) {
         self.fill_rect(gx, gy, gx + gw, gy + gh, COL_TRACK);
-        self.fill_rect(gx, gy + gh / 2, gx + gw, gy + gh / 2 + 1, COL_RULE);
-        let skip = s.bars_ms.len().saturating_sub(bars_max);
+        let n = (gw / 3).max(1) as usize;
+        let skip = s.bars_ms.len().saturating_sub(n);
         let slice = &s.bars_ms[skip..];
-        let start = bars_max.saturating_sub(slice.len());
+        if slice.is_empty() {
+            return;
+        }
+        let mut sorted: Vec<f32> = slice.iter().copied().filter(|v| v.is_finite()).collect();
+        sorted.sort_by(f32::total_cmp);
+        let pick = |q: f64| {
+            sorted
+                .get(((sorted.len() as f64 - 1.0) * q).round() as usize)
+                .copied()
+                .unwrap_or(0.0) as f64
+        };
+        let median = pick(0.5).max(1.0);
+        let wanted = (pick(0.9) * 1.2).max(40.0);
+        let top = [50.0, 100.0, 150.0, 200.0, 300.0, 500.0, 1000.0]
+            .into_iter()
+            .find(|&t| t >= wanted)
+            .unwrap_or(1000.0);
+        let y_of = |ms: f64| gy + gh - ((ms / top).clamp(0.0, 1.0) * f64::from(gh)).round() as i32;
+        let start = n - slice.len();
         for (i, &ft) in slice.iter().enumerate() {
-            let bx = gx + ((start + i) as i32) * 3;
-            let frac = (f64::from(ft) / 66.67).clamp(0.06, 1.0);
-            let bh = ((frac * gh as f64).round() as i32).clamp(1, gh);
-            let col = if ft <= 34.0 {
-                COL_GREEN
-            } else if ft <= 50.0 {
+            let ft = f64::from(ft);
+            let x = gx + ((start + i) as i32) * 3;
+            let y = y_of(ft).min(gy + gh - 1);
+            let col = if ft > median * 2.2 && ft > 60.0 {
+                COL_RED
+            } else if ft > median * 1.45 && ft > 40.0 {
                 COL_AMBER
             } else {
-                COL_RED
+                COL_BAR
             };
-            self.fill_rect(bx, gy + gh - bh, bx + 2, gy + gh, col);
+            self.fill_rect(x, y, x + 2, gy + gh, col);
         }
-        gw
+        // Guides over the bars, their frame rates in the gutter to the right.
+        for (ms, label) in [(1000.0 / 30.0, "30"), (100.0, "10")] {
+            if ms < top * 0.97 {
+                let y = y_of(ms);
+                let mut x = gx;
+                while x < gx + gw {
+                    self.fill_rect(x, y, (x + 3).min(gx + gw), y + 1, COL_GUIDE);
+                    x += 6;
+                }
+                if labels {
+                    self.text(self.font_reg, gx + gw + 3, y - 6, 13, label, COL_FAINT);
+                }
+            }
+        }
+    }
+
+    /// A labelled meter on one text row: `label`, a thin bar filled to
+    /// `frac`, and `value` after it.
+    fn meter(&self, x: i32, y: i32, w: i32, label: &str, frac: f64, value: &str, col: COLORREF) {
+        self.text(self.font_reg, x, y, 26, label, COL_DIM);
+        let (bx, bw) = (x + 27, 44);
+        self.fill_rect(bx, y + 4, bx + bw, y + 7, COL_METER);
+        let filled = (frac.clamp(0.0, 1.0) * f64::from(bw)).round() as i32;
+        if filled > 0 {
+            self.fill_rect(bx, y + 4, bx + filled, y + 7, col);
+        }
+        self.text(self.font_reg, bx + bw + 4, y, w - (bw + 31), value, col);
+    }
+
+    /// `label value` at `x`, the next free place after it (or `x` if there
+    /// is no room before `right`).
+    fn pair(&self, x: i32, y: i32, right: i32, label: &str, value: &str, col: COLORREF) -> i32 {
+        let need = 6 * (label.chars().count() + value.chars().count()) as i32 + 4;
+        if x + need > right {
+            return x;
+        }
+        let used = self.text(self.font_reg, x, y, right - x, label, COL_DIM);
+        let x = x + used + 4;
+        let used = self.text(self.font_reg, x, y, right - x, value, col);
+        x + used + 13
     }
 
     fn paint(&self, s: &Snapshot, mode: u8) {
         let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
-        let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
-        let compact = mode == MODE_COMPACT;
         self.fill_px(
             RECT {
                 left: 0,
@@ -1148,48 +1063,24 @@ impl GdiSurface {
             },
             COL_BG,
         );
+        let fps_text = if s.fps >= 99.95 {
+            format!("{:.0}", s.fps)
+        } else {
+            format!("{:.1}", s.fps)
+        };
+        let ms_text = if s.ms >= 99.5 {
+            format!("{:.0} ms", s.ms)
+        } else {
+            format!("{:.1} ms", s.ms)
+        };
 
         if mode == MODE_FPS {
-            let head = format!("{:5.1} FPS", s.fps);
-            self.text(self.font_head, 9, 6, self.wide - 18, &head, fps_col(s.fps));
+            let used = self.text(self.font_head, 9, 6, 60, &fps_text, COL_TEXT);
+            let x = 9 + used + 3;
+            let used = self.text(self.font_bold, x, 9, 24, "fps", COL_DIM);
+            self.text(self.font_reg, x + used + 9, 9, self.wide - x - used - 18, &ms_text, COL_DIM);
             return;
         }
-        let head = format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms);
-        self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
-        // The size the title renders at, the output size, and what scales it;
-        // just the size when it renders at the output size.
-        let sizes = |upscaler: &str| {
-            let [ow, oh] = s.output_size;
-            let [rw, rh] = s.render_size;
-            if s.render_size == s.output_size {
-                format!("{ow}x{oh} [Native]")
-            } else {
-                format!("{rw}x{rh} -> {ow}x{oh} [{upscaler}]")
-            }
-        };
-        let badge = if compact {
-            format!(
-                "{} | {}",
-                sizes(s.upscaler.short),
-                crate::framegen::hud_tag()
-            )
-        } else {
-            format!(
-                "VIctory {} | {} | {} | {}",
-                env!("VICTORY_BUILD"),
-                s.mode_tag,
-                sizes(s.upscaler.name),
-                crate::framegen::hud_tag()
-            )
-        };
-        self.text(
-            self.font_bold,
-            BADGE_X,
-            7,
-            self.wide - BADGE_X - 9,
-            &badge,
-            COL_CYAN,
-        );
 
         let vram_pct = if s.vram_budget > 0 {
             s.vram_used as f64 * 100.0 / s.vram_budget as f64
@@ -1198,376 +1089,135 @@ impl GdiSurface {
         };
         let gpu_idle = (s.c[1] / 1e3).min(s.ms);
         let gpu_busy = (s.ms - gpu_idle).max(0.0);
-        let hitch_col = if s.hitches_10s == 0 {
-            COL_GREEN
-        } else {
-            COL_RED
-        };
-
-        if compact {
-            let gw = self.graph(s, 9, 21, 100, 14);
-            let rx = 9 + gw + 6;
-            self.text(
-                self.font_reg,
-                rx,
-                22,
-                self.wide - rx - 9,
-                &format!("{} hitch", s.hitches_10s),
-                hitch_col,
-            );
-            let strip = format!(
-                "1% {:.1} | S {:.0} G {:.0}ms | V {:.1}/{:.1}G {:.0}% | R {:.1}G",
-                s.low_1pct_fps,
-                s.c[0] / 1e3,
-                gpu_busy,
-                gb(s.vram_used),
-                gb(s.vram_budget),
-                vram_pct,
-                gb(s.working_bytes)
-            );
-            self.text(self.font_reg, 9, 38, self.wide - 18, &strip, COL_TEXT);
-            let hw = format!("{} · {}", short_cpu(s.cpu), short_gpu(&s.adapter));
-            self.text(self.font_reg, 9, 51, self.wide - 18, &hw, COL_DIM);
-            return;
-        }
-
-        // ── Hardware line: CPU, GPU, RAM ──
-        let mut x = 9;
-        for (label, value) in [
-            ("CPU", s.cpu.to_owned()),
-            ("GPU", s.adapter.clone()),
-            ("RAM", format!("{:.1} GB", gb(s.sys_total))),
-        ] {
-            let room = self.wide - 9 - x;
-            if room < 30 {
-                break;
-            }
-            self.text(self.font_reg, x, 21, 24, label, COL_DIM);
-            x += 24;
-            let used = self.text(self.font_reg, x, 21, room - 24, &value, COL_TEXT);
-            x += used + 18;
-        }
-
-        let gx = 9;
-        let gw = self.graph(s, gx, 35, 96, 14);
-        let right_x = gx + gw + 10;
-        let hitch_s = match s.last_hitch {
-            Some((hms, ago)) => format!(
-                "1% {:4.1}  Hitches: {} ({:.0}ms, {}s ago)",
-                s.low_1pct_fps, s.hitches_10s, hms, ago
-            ),
-            None => format!(
-                "1% {:4.1}  Hitches: 0  Max: {:.0}ms",
-                s.low_1pct_fps, s.worst_ms
-            ),
-        };
-        self.text(
-            self.font_reg,
-            right_x,
-            36,
-            self.wide - right_x - 9,
-            &hitch_s,
-            hitch_col,
-        );
-
-        let top_y = 55;
-        let row_h = 12;
-        let col_w = 210;
-        let c1 = 9;
-        let c2 = c1 + col_w + 6;
-        let c3 = c2 + col_w + 6;
-        let r = |row: i32| top_y + row * row_h;
-
-        // ── Column 1: Frames & CPU ──
-        self.section(c1, r(0), col_w, "Frames");
-        self.kv(
-            c1,
-            r(1),
-            col_w,
-            "1% low",
-            &format!("{:.1} FPS", s.low_1pct_fps),
-            fps_col(s.low_1pct_fps),
-        );
-        self.kv(
-            c1,
-            r(2),
-            col_w,
-            "Worst",
-            &format!("{:.1} ms", s.worst_ms),
-            ms_col(s.worst_ms),
-        );
-        self.kv(
-            c1,
-            r(3),
-            col_w,
-            "Output",
-            &format!("{}x{}", s.output_size[0], s.output_size[1]),
-            COL_TEXT,
-        );
-        self.kv(
-            c1,
-            r(4),
-            col_w,
-            "Dropped",
-            &format!("{} draws", count(s.dropped)),
-            if s.dropped == 0 { COL_GREEN } else { COL_AMBER },
-        );
-
-        self.section(c1, r(6), col_w, "CPU");
-        self.kv(
-            c1,
-            r(7),
-            col_w,
-            "VIctory",
-            &format!("{:.0}% ({:.1} cores)", s.proc_cpu_pct, s.proc_cores),
-            pct_col(s.proc_cpu_pct, 65.0, 85.0),
-        );
-        self.kv(
-            c1,
-            r(8),
-            col_w,
-            "Machine",
-            &format!("{:.0}%", s.sys_cpu_pct),
-            pct_col(s.sys_cpu_pct, 75.0, 92.0),
-        );
-        self.kv(
-            c1,
-            r(9),
-            col_w,
-            "Submit",
-            &format!("{:.1} ms/f", s.c[0] / 1e3),
-            ms_col(s.c[0] / 1e3),
-        );
-        self.kv(
-            c1,
-            r(10),
-            col_w,
-            "Copy prep",
-            &format!("{:.1} ms/f", s.c[4] / 1e3),
-            ms_col(s.c[4] / 1e3 * 1.4),
-        );
-        self.kv(
-            c1,
-            r(11),
-            col_w,
-            "xmem pool",
-            &format!("V {:.1} GB  R {:.1} GB", gb(s.um_vram), gb(s.um_ram)),
-            COL_GREEN,
-        );
-        self.text(
-            self.font_reg,
-            c1 + 3,
-            r(12) + 1,
-            col_w,
-            "F3 hide Shift+F3 compact F1 Config",
-            COL_DIM,
-        );
-        self.text(
-            self.font_reg,
-            c3 + 3,
-            r(12) + 1,
-            col_w,
-            "F3+Arrows move  F3+ +/-/0 size",
-            COL_DIM,
-        );
-
-        // ── Column 2: GPU & VRAM ──
-        self.section(c2, r(0), col_w, "GPU");
-        self.kv(
-            c2,
-            r(1),
-            col_w,
-            "Draws",
-            &format!("{}/f", count(s.c[9] as u64)),
-            COL_TEXT,
-        );
-        self.kv(
-            c2,
-            r(2),
-            col_w,
-            "GPU / Wait",
-            &format!("{:.1} / {:.1} ms", gpu_busy, s.c[3] / 1e3),
-            COL_TEXT,
-        );
-        self.kv(
-            c2,
-            r(3),
-            col_w,
-            "Prep / Tex",
-            &format!("{:.1} / {:.1} ms", s.c[4] / 1e3, s.c[6] / 1e3),
-            COL_TEXT,
-        );
-        self.kv(
-            c2,
-            r(4),
-            col_w,
-            "Transfers",
-            &format!("{:.1} MB/f up", mb(s.c[8] as u64 + s.c[7] as u64)),
-            COL_TEXT,
-        );
-        self.kv(
-            c2,
-            r(5),
-            col_w,
-            "xmem maps",
-            &format!(
-                "{} direct / {} ref",
-                count(s.um_inplace),
-                count(s.um_refused)
-            ),
-            if s.um_refused == 0 {
-                COL_GREEN
-            } else {
-                COL_AMBER
-            },
-        );
-
-        self.section(c2, r(7), col_w, "GPU Memory");
-        self.kv(
-            c2,
-            r(8),
-            col_w,
-            "VRAM",
-            &format!(
-                "{:.2}/{:.2} GB ({:.0}%)",
-                gb(s.vram_used),
-                gb(s.vram_budget),
-                vram_pct
-            ),
-            pct_col(vram_pct, 82.0, 91.0),
-        );
-        self.kv(
-            c2,
-            r(9),
-            col_w,
-            "Shared GPU",
-            &format!("{:.2} GB", gb(s.shared_used)),
-            COL_TEXT,
-        );
-        self.kv(
-            c2,
-            r(10),
-            col_w,
-            "RT / Tex",
-            &format!("{:.2} / {:.2} GB", gb(s.vram_rt), gb(s.vram_tex)),
-            COL_TEXT,
-        );
-        self.kv(
-            c2,
-            r(11),
-            col_w,
-            "Buf / BVH",
-            &format!("{:.2} / {:.2} GB", gb(s.vram_buf), gb(s.vram_bvh)),
-            COL_TEXT,
-        );
-        self.kv(
-            c2,
-            r(12),
-            col_w,
-            "Tex queue",
-            &format!("{} due / {} wait", count(s.tex_q_due), count(s.tex_q_wait)),
-            if s.tex_q_due > 400 {
-                COL_AMBER
-            } else {
-                COL_GREEN
-            },
-        );
-
-        // ── Column 3: Translation & System Memory ──
-        self.section(c3, r(0), col_w, "Translation");
-        self.kv(
-            c3,
-            r(1),
-            col_w,
-            "Tex alive",
-            &format!("{} handles", count(s.tex_alive_n)),
-            COL_TEXT,
-        );
-        self.kv(
-            c3,
-            r(2),
-            col_w,
-            "Tex staging",
-            &format!("{:.0} MB", mb(s.tex_staging)),
-            COL_TEXT,
-        );
-        self.kv(
-            c3,
-            r(3),
-            col_w,
-            "Host lists",
-            &format!("{} alive", count(s.host_lists_alive)),
-            COL_TEXT,
-        );
-        self.kv(
-            c3,
-            r(4),
-            col_w,
-            "HUD cost",
-            &format!("{:.0} us/f", s.overlay_us),
-            COL_DIM,
-        );
-
-        self.section(c3, r(6), col_w, "Process & System");
-        self.kv(
-            c3,
-            r(7),
-            col_w,
-            "Private",
-            &format!("{:.2} GB", gb(s.private_bytes)),
-            COL_TEXT,
-        );
-        self.kv(
-            c3,
-            r(8),
-            col_w,
-            "Working set",
-            &format!("{:.2} GB", gb(s.working_bytes)),
-            COL_TEXT,
-        );
-
+        let gpu_pct = if s.ms > 0.0 { gpu_busy * 100.0 / s.ms } else { 0.0 };
         let sys_used = s.sys_total.saturating_sub(s.sys_avail);
-        let sys_pct = if s.sys_total > 0 {
+        let ram_pct = if s.sys_total > 0 {
             sys_used as f64 * 100.0 / s.sys_total as f64
         } else {
             0.0
         };
-        let (pressure, pcol) = if s.mem_load_pct >= 92 || gb(s.sys_avail) < 2.0 {
-            ("Critical", COL_RED)
+        let ram_col = if s.mem_load_pct >= 92 || gb(s.sys_avail) < 2.0 {
+            COL_RED
         } else if s.mem_load_pct >= 82 || gb(s.sys_avail) < 4.5 {
-            ("Elevated", COL_AMBER)
+            COL_AMBER
         } else {
-            ("Normal", COL_GREEN)
+            COL_GREEN
         };
-        self.kv(
-            c3,
-            r(9),
-            col_w,
-            "System RAM",
-            &format!(
-                "{:.1}/{:.1} GB ({:.0}%)",
-                gb(sys_used),
-                gb(s.sys_total),
-                sys_pct
-            ),
-            pct_col(sys_pct, 80.0, 90.0),
+        let hitch_col = if s.hitches_10s == 0 { COL_TEXT } else { COL_RED };
+        let sizes = |upscaler: &str| {
+            let [ow, oh] = s.output_size;
+            let [rw, rh] = s.render_size;
+            if s.render_size == s.output_size {
+                format!("{ow}x{oh} native")
+            } else {
+                format!("{rw}x{rh} \u{2192} {ow}x{oh} {upscaler}")
+            }
+        };
+        let fg = crate::framegen::hud_tag().trim_start_matches("FG:").to_ascii_lowercase();
+
+        if mode == MODE_COMPACT {
+            let used = self.text(self.font_head, 9, 4, 54, &fps_text, COL_TEXT);
+            let x = 9 + used + 3;
+            self.text(self.font_bold, x, 7, 24, "fps", COL_DIM);
+            self.text(self.font_reg, 9, 19, 80, &ms_text, COL_DIM);
+            self.graph(s, 100, 5, self.wide - 109, 22, false);
+            let right = self.wide - 9;
+            let mut x = 9;
+            x = self.pair(x, 31, right, "1%", &format!("{:.1}", s.low_1pct_fps), COL_TEXT);
+            x = self.pair(x, 31, right, "GPU", &format!("{gpu_pct:.0}%"), COL_TEXT);
+            x = self.pair(x, 31, right, "VRAM", &format!("{vram_pct:.0}%"), pct_col(vram_pct, 82.0, 91.0));
+            let _ = self.pair(x, 31, right, "RAM", &format!("{ram_pct:.0}%"), ram_col);
+            return;
+        }
+
+        // ── The readout: the frame rate, large, and the frame time under it ──
+        let used = self.text(self.font_big, 9, 2, 72, &fps_text, COL_TEXT);
+        self.text(self.font_bold, 9 + used + 3, 15, 24, "fps", COL_DIM);
+        self.text(self.font_reg, 10, 32, 80, &ms_text, COL_DIM);
+
+        // ── The frame-time graph ──
+        let (gx, gw) = (100, 255);
+        self.graph(s, gx, 5, gw, 38, true);
+
+        // ── Meters ──
+        let mx = gx + gw + 26;
+        let mw = self.wide - mx - 9;
+        self.meter(mx, 3, mw, "CPU", s.sys_cpu_pct / 100.0, &format!("{:.0}%", s.sys_cpu_pct), pct_col(s.sys_cpu_pct, 75.0, 92.0));
+        self.meter(mx, 14, mw, "GPU", gpu_pct / 100.0, &format!("{gpu_pct:.0}%"), COL_CYAN);
+        self.meter(
+            mx,
+            25,
+            mw,
+            "VRAM",
+            vram_pct / 100.0,
+            &format!("{:.1}/{:.1}G", gb(s.vram_used), gb(s.vram_budget)),
+            pct_col(vram_pct, 82.0, 91.0),
         );
-        self.kv(
-            c3,
-            r(10),
-            col_w,
-            "Available",
-            &format!("{:.2} GB ({pressure})", gb(s.sys_avail)),
-            pcol,
+        self.meter(
+            mx,
+            36,
+            mw,
+            "RAM",
+            ram_pct / 100.0,
+            &format!("{:.1}/{:.0}G", gb(sys_used), gb(s.sys_total)),
+            ram_col,
         );
-        self.kv(
-            c3,
-            r(11),
-            col_w,
-            "Commit left",
-            &format!("{:.1} GB", gb(s.commit_left)),
-            COL_DIM,
+
+        self.fill_rect(9, 51, self.wide - 9, 52, COL_RULE);
+
+        // ── Two lines of what the frame was made of ──
+        let right = self.wide - 9;
+        let mut x = 9;
+        x = self.pair(x, 56, right, "1% low", &format!("{:.1} fps", s.low_1pct_fps), COL_TEXT);
+        x = self.pair(x, 56, right, "worst", &format!("{:.0} ms", s.worst_ms), COL_TEXT);
+        let hitches = match s.last_hitch {
+            Some((ms, ago)) if s.hitches_10s > 0 => format!("{} ({ms:.0} ms, {ago}s ago)", s.hitches_10s),
+            _ => "0".to_owned(),
+        };
+        x = self.pair(x, 56, right, "hitches", &hitches, hitch_col);
+        let _ = self.pair(
+            x,
+            56,
+            right,
+            "cpu",
+            &format!("{:.1} cores", s.proc_cores),
+            COL_TEXT,
         );
+        let mut x = 9;
+        x = self.pair(x, 68, right, "draws", &count(s.c[9] as u64), COL_TEXT);
+        x = self.pair(
+            x,
+            68,
+            right,
+            "dropped",
+            &count(s.dropped),
+            if s.dropped == 0 { COL_TEXT } else { COL_AMBER },
+        );
+        x = self.pair(x, 68, right, "submit", &format!("{:.1} ms", s.c[0] / 1e3), COL_TEXT);
+        x = self.pair(x, 68, right, "gpu wait", &format!("{:.1} ms", s.c[3] / 1e3), COL_TEXT);
+        let _ = self.pair(
+            x,
+            68,
+            right,
+            "tex",
+            &format!("{} due", count(s.tex_q_due)),
+            if s.tex_q_due > 400 { COL_AMBER } else { COL_TEXT },
+        );
+
+        // ── Footer: what is shown, how, and where it came from ──
+        let foot = format!(
+            "{}  \u{b7}  fg {}  \u{b7}  {}  \u{b7}  VIctory {}",
+            sizes(s.upscaler.name),
+            fg,
+            s.mode_tag,
+            env!("VICTORY_BUILD")
+        );
+        let keys = "F1 menu  F3 hide";
+        let keys_w = 6 * keys.len() as i32;
+        let used = self.text(self.font_reg, 9, 83, right - 9 - keys_w - 12, &foot, COL_FAINT);
+        if 9 + used + 12 + keys_w <= right {
+            self.text(self.font_reg, right - keys_w, 83, keys_w, keys, COL_FAINT);
+        }
     }
 
     /// What a first run is doing and what happens next.
@@ -2036,7 +1686,6 @@ pub(super) struct Panel {
     frame_times_ms: VecDeque<f32>,
     hitches: VecDeque<Instant>,
     last_hitch: Option<(f64, Instant)>,
-    adapter: Option<String>,
     output_size: [u32; 2],
     snapshot: Option<Snapshot>,
     changed: bool,
@@ -2065,7 +1714,6 @@ impl Panel {
             frame_times_ms: VecDeque::with_capacity(WINDOW_SAMPLES + 8),
             hitches: VecDeque::new(),
             last_hitch: None,
-            adapter: None,
             output_size: [2560, 1440],
             snapshot: None,
             changed: false,
@@ -2146,22 +1794,9 @@ impl Panel {
             fps
         };
 
-        let (working_bytes, private_bytes) = process_memory();
-        let [vram_budget, vram_used, _, shared_used] = host.video_memory().unwrap_or_default();
-        let (sys_total, sys_avail, commit_left, mem_load_pct) = system_ram();
-        let tex_alive_n = crate::resource::HOST_TEXTURES[0].load(Ordering::Relaxed);
-        let all_tex = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
-        let filled_tex = crate::resource::KINDS[1].load(Ordering::Relaxed);
-        let vram_rt = all_tex.saturating_sub(filled_tex);
-        let pool_bytes = crate::pool::memory()[0] << 20;
-        let vram_tex = filled_tex.max(pool_bytes);
-        let [vram_buf, vram_bvh] = crate::shadow::vram_breakdown();
+        let [vram_budget, vram_used, _, _] = host.video_memory().unwrap_or_default();
+        let (sys_total, sys_avail, _, mem_load_pct) = system_ram();
         let tex_q_due = crate::draw::HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
-        let tex_q_wait = crate::draw::HEAP_TEXTURES_QUEUE[2].load(Ordering::Relaxed);
-        let tex_staging = crate::texture::live_staging_bytes();
-        let host_lists_alive = super::ALIVE[0].load(Ordering::Relaxed);
-        let (um_ram, um_vram, um_inplace, um_refused) = crate::um::panel_counts();
-        let adapter = self.adapter.get_or_insert_with(|| gpu_name(host)).clone();
 
         let mode_tag = if crate::pipeline::builder_runs() {
             "xmem RT".to_owned()
@@ -2177,7 +1812,6 @@ impl Panel {
             .skip(bars_start)
             .copied()
             .collect();
-        let overlay_us = self.cost.as_secs_f64() * 1e6 / frames;
 
         self.snapshot = Some(Snapshot {
             fps,
@@ -2192,35 +1826,15 @@ impl Panel {
             render_size: upscaler.render_size(self.output_size),
             upscaler,
             mode_tag,
-            proc_cpu_pct: self.cpu.proc_pct,
             proc_cores: self.cpu.proc_cores,
             sys_cpu_pct: self.cpu.sys_pct,
             c,
             dropped: crate::draw::dropped_now(),
-            overlay_us,
-            adapter,
-            cpu: cpu_name(),
             vram_used,
             vram_budget,
-            shared_used,
-            vram_rt,
-            vram_tex,
-            vram_buf,
-            vram_bvh,
-            tex_alive_n,
             tex_q_due,
-            tex_q_wait,
-            tex_staging,
-            host_lists_alive,
-            um_ram,
-            um_vram,
-            um_inplace,
-            um_refused,
-            private_bytes,
-            working_bytes,
             sys_total,
             sys_avail,
-            commit_left,
             mem_load_pct,
             bars_ms,
         });
@@ -2406,72 +2020,41 @@ mod tests {
         c[9] = if stress { 31_877.0 } else { 10_599.0 };
         let bars = (0..GRAPH_BARS)
             .map(|i| {
-                let base = if stress { 70.0 } else { 30.0 };
-                base * (0.8 + ((i * 37) % 11) as f32 / 20.0) + if i % 17 == 0 { 90.0 } else { 0.0 }
+                let base = if stress { 70.0 } else { 112.0 };
+                base * (0.85 + ((i * 37) % 11) as f32 / 40.0) + if i % 41 == 7 { 120.0 } else { 0.0 }
             })
             .collect();
         Snapshot {
-            fps: if stress { 9.4 } else { 7.8 },
-            ms: if stress { 106.7 } else { 128.4 },
-            low_1pct_fps: if stress { 4.1 } else { 8.3 },
+            fps: if stress { 9.4 } else { 8.7 },
+            ms: if stress { 106.7 } else { 114.9 },
+            low_1pct_fps: if stress { 4.1 } else { 6.2 },
             worst_ms: if stress { 1250.3 } else { 238.5 },
-            hitches_10s: if stress { 120 } else { 15 },
-            last_hitch: Some(if stress { (1250.0, 3) } else { (239.0, 0) }),
-            output_size: if stress { [3840, 2160] } else { [2560, 1440] },
-            render_size: if stress { [1920, 1080] } else { [2560, 1440] },
+            hitches_10s: if stress { 120 } else { 2 },
+            last_hitch: Some(if stress { (1250.0, 3) } else { (239.0, 4) }),
+            output_size: if stress { [3840, 2160] } else { [1920, 1080] },
+            render_size: if stress { [1920, 1080] } else { [1280, 720] },
             upscaler: if stress {
                 &Upscaler {
                     scale: 0.5,
                     name: "FSR 4 Performance",
-                    short: "FSR4 P",
                 }
             } else {
                 &Upscaler {
-                    scale: 1.0,
-                    name: "Built in",
-                    short: "Built in",
+                    scale: 2.0 / 3.0,
+                    name: "FSR 3",
                 }
             },
             mode_tag: "xmem RT".to_owned(),
-            proc_cpu_pct: if stress { 97.0 } else { 52.0 },
             proc_cores: if stress { 15.6 } else { 4.1 },
             sys_cpu_pct: if stress { 99.0 } else { 80.0 },
             c,
             dropped: if stress { 1834 } else { 0 },
-            overlay_us: if stress { 1210.0 } else { 433.0 },
-            adapter: if stress {
-                "AMD Radeon RX 7900 XTX (RADV NAVI31)"
-            } else {
-                "AMD Radeon RX 9070 XT (RADV GFX1201)"
-            }
-            .to_owned(),
-            cpu: if stress {
-                "AMD Ryzen 9 7950X3D 16-Core"
-            } else {
-                cpu_name()
-            },
-            vram_used: g(if stress { 23.41 } else { 11.58 }),
-            vram_budget: g(if stress { 23.98 } else { 14.52 }),
-            shared_used: g(if stress { 18.02 } else { 11.66 }),
-            vram_rt: g(if stress { 3.12 } else { 1.68 }),
-            vram_tex: g(if stress { 17.88 } else { 6.19 }),
-            vram_buf: g(if stress { 1.21 } else { 0.09 }),
-            vram_bvh: g(if stress { 0.98 } else { 0.14 }),
-            tex_alive_n: if stress { 1_284_551 } else { 55_128 },
+            vram_used: g(if stress { 23.41 } else { 6.12 }),
+            vram_budget: g(if stress { 23.98 } else { 7.21 }),
             tex_q_due: if stress { 12_045 } else { 1 },
-            tex_q_wait: if stress { 99_231 } else { 22_713 },
-            tex_staging: if stress { 2048 } else { 327 } << 20,
-            host_lists_alive: if stress { 18_450 } else { 2961 },
-            um_ram: g(if stress { 31.0 } else { 9.5 }),
-            um_vram: g(if stress { 12.3 } else { 2.3 }),
-            um_inplace: if stress { 148_211 } else { 21_914 },
-            um_refused: if stress { 2390 } else { 37 },
-            private_bytes: g(if stress { 22.6 } else { 3.23 }),
-            working_bytes: g(if stress { 24.1 } else { 3.29 }),
-            sys_total: g(if stress { 62.7 } else { 30.4 }),
-            sys_avail: g(if stress { 1.52 } else { 9.71 }),
-            commit_left: g(if stress { 3.4 } else { 16.9 }),
-            mem_load_pct: if stress { 97 } else { 68 },
+            sys_total: g(if stress { 62.7 } else { 15.5 }),
+            sys_avail: g(if stress { 1.52 } else { 3.4 }),
+            mem_load_pct: if stress { 97 } else { 78 },
             bars_ms: bars,
         }
     }

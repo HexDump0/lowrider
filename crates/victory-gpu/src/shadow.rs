@@ -101,11 +101,6 @@ struct Card {
 /// traced through).
 static CARD_SIDE_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Local-VRAM buffer breakdown for the HUD: `[card_buffers, bvh_arenas]`.
-pub(crate) fn vram_breakdown() -> [u64; 2] {
-    [0, 1].map(|i| CARD_SIDE_BYTES[i].load(Ordering::Relaxed))
-}
-
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 

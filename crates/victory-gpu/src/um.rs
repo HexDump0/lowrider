@@ -1857,15 +1857,6 @@ pub(crate) fn heat_from(at: usize, len: usize) {
     residency::heat(at, len.min(2 << 20));
 }
 
-pub(crate) fn panel_counts() -> (u64, u64, u64, u64) {
-    (
-        STATS[0].load(Ordering::Relaxed),
-        STATS[1].load(Ordering::Relaxed),
-        STATS[6].load(Ordering::Relaxed),
-        STATS[7].load(Ordering::Relaxed),
-    )
-}
-
 pub(crate) fn line() -> Option<String> {
     get()?;
     static LAST: AtomicU64 = AtomicU64::new(0);
