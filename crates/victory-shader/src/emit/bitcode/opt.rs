@@ -646,6 +646,36 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    /// Whether `v` is `dx.op.binary.i32(UMin=40, x, k)`, in either operand
+    /// order. From VIctory main 3b72421 (lobomfz/VIctory-xmem, GPL-3.0).
+    pub(crate) fn is_umin_k(&self, v: V, x: V, k: u64) -> bool {
+        let V::Inst(i) = v else { return false };
+        let Op::Call(_, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        if args.len() != 3 || self.int_k(args[0]).map(|(_, c)| c) != Some(40) {
+            return false;
+        }
+        (args[1] == x && self.int_k(args[2]).map(|(_, c)| c) == Some(k))
+            || (args[2] == x && self.int_k(args[1]).map(|(_, c)| c) == Some(k))
+    }
+
+    /// If `v` is `Add(a, b)` with one operand [`Self::is_umin_k`]`(_, x, k)`,
+    /// the other operand.
+    pub(crate) fn add_with_umin_k(&self, v: V, x: V, k: u64) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else {
+            return None;
+        };
+        if self.is_umin_k(a, x, k) {
+            Some(b)
+        } else if self.is_umin_k(b, x, k) {
+            Some(a)
+        } else {
+            None
+        }
+    }
+
     /// The bits of a 32-bit float that is a constant, given as one or as a
     /// cast of an integer constant.
     pub(crate) fn float_k(&self, v: V) -> Option<f32> {

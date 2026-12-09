@@ -16907,6 +16907,44 @@ impl<'a> Lower<'a> {
                     // glass showed bands of the same cell.
                     lane = m31(self, lane);
                 }
+                // An all-ones or zero mask needs no counting (VIctory main
+                // 3b72421): `lo(0, b)` is `b`, `lo(-1, b)` is `min(lane, 32)
+                // + b` (`lane + b` in a wave32 host), `hi(-1, b)` adds `lane -
+                // min(lane, 32)` (lanes under 64), and the usual pair `hi(-1,
+                // lo(-1, 0))` folds to `lane`.
+                if ballot.is_none() {
+                    let i32t = self.s.t.i32;
+                    let umin32 = |l: &mut Self, x: V| {
+                        let k32 = k(l, 32);
+                        l.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[x, k32])
+                    };
+                    let plus = |l: &mut Self, n: V, b: V| {
+                        if l.s.m.int_k(b) == Some((32, 0)) {
+                            n
+                        } else {
+                            l.s.m.bin(c, Bin::Add, n, b)
+                        }
+                    };
+                    match self.s.m.int_k(a) {
+                        Some((32, 0)) => return Ok(b),
+                        Some((32, 0xffff_ffff)) if name == "v_mbcnt_lo_u32_b32" => {
+                            let n = if wave64 { umin32(self, lane) } else { lane };
+                            return Ok(plus(self, n, b));
+                        }
+                        Some((32, 0xffff_ffff)) => {
+                            if self.s.m.is_umin_k(b, lane, 32) {
+                                return Ok(lane);
+                            }
+                            if let Some(other) = self.s.m.add_with_umin_k(b, lane, 32) {
+                                return Ok(self.s.m.bin(c, Bin::Add, lane, other));
+                            }
+                            let lo = umin32(self, lane);
+                            let n = self.s.m.bin(c, Bin::Sub, lane, lo);
+                            return Ok(plus(self, n, b));
+                        }
+                        _ => {}
+                    }
+                }
                 // The set bits of `word` below bit `below`, all from 32 on.
                 let count = |l: &mut Self, word: V, below: V| {
                     let (one, k32, ones) = (k(l, 1), k(l, 32), k(l, u32::MAX));
@@ -19634,7 +19672,6 @@ impl<'a> Lower<'a> {
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
-        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
@@ -19643,17 +19680,39 @@ impl<'a> Lower<'a> {
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
         let mut indices = [z; 3];
-        for (k, slot) in indices.iter_mut().enumerate() {
-            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
-            let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(n) = written {
-                let n = self.s.m.i32(n);
-                let past = self.s.m.cmp(c, pred::IUGE, i, n);
-                culled = self.s.m.bin(c, Bin::Or, culled, past);
+        let culled = if let Some(n) = written.filter(|&n| n.is_power_of_two() && n <= 512) {
+            // A power-of-two count (all the title's mesh programs: 128): an
+            // index is past it when a bit from n up is set, so one mask test
+            // culls, and the indices keep their low bits (VIctory main 3b72421).
+            let hi = 0x1FF & !(n - 1);
+            let bad = self.s.m.i32(0x8000_0000 | hi | (hi << 10) | (hi << 20));
+            let bad = self.s.m.bin(c, Bin::And, x, bad);
+            let mask = self.s.m.i32(n - 1);
+            for (k, slot) in indices.iter_mut().enumerate() {
+                let i = if k == 0 {
+                    x
+                } else {
+                    let shift = self.s.m.i32(10 * k as u32);
+                    self.s.m.bin(c, Bin::LShr, x, shift)
+                };
+                *slot = self.s.m.bin(c, Bin::And, i, mask);
             }
-            *slot = i;
-        }
+            self.s.m.cmp(c, pred::NE, bad, z)
+        } else {
+            let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+            for (k, slot) in indices.iter_mut().enumerate() {
+                let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
+                let i = self.s.m.bin(c, Bin::LShr, x, shift);
+                let i = self.s.m.bin(c, Bin::And, i, mask);
+                if let Some(n) = written {
+                    let n = self.s.m.i32(n);
+                    let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                    culled = self.s.m.bin(c, Bin::Or, culled, past);
+                }
+                *slot = i;
+            }
+            culled
+        };
         let void = self.s.t.void;
         if let Some((out_uav, group_base)) = self.mesh_emu.as_ref().map(|e| (e.out_uav, e.group_base)) {
             // The console's word, culled as the native program culls it; the
