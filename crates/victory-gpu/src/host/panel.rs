@@ -49,7 +49,10 @@ use victory_core::menu;
 const EVERY: Duration = Duration::from_millis(250);
 const GRAPH_BARS: usize = 110;
 const WINDOW_SAMPLES: usize = 240;
+/// A hitch: a frame of at least this long and [`HITCH_TIMES`] the usual one
+/// (a steady 8 fps is no hitch, a 300 ms frame in it is).
 const HITCH_MS: f64 = 80.0;
+const HITCH_TIMES: f64 = 2.0;
 const UPLOADS: usize = 4;
 
 const MODE_HIDDEN: u8 = 0;
@@ -1798,6 +1801,8 @@ pub(super) struct Panel {
     frame_times_ms: VecDeque<f32>,
     hitches: VecDeque<Instant>,
     last_hitch: Option<(f64, Instant)>,
+    /// The usual frame time, ms: an average that hitches do not move.
+    usual_ms: f64,
     output_size: [u32; 2],
     snapshot: Option<Snapshot>,
     changed: bool,
@@ -1834,6 +1839,7 @@ impl Panel {
             frame_times_ms: VecDeque::with_capacity(WINDOW_SAMPLES + 8),
             hitches: VecDeque::new(),
             last_hitch: None,
+            usual_ms: 0.0,
             output_size: [2560, 1440],
             snapshot: None,
             changed: false,
@@ -1885,7 +1891,16 @@ impl Panel {
                 self.frame_times_ms.pop_front();
             }
             self.frame_times_ms.push_back(dt_ms as f32);
-            if dt_ms >= HITCH_MS {
+            let hitch = dt_ms >= HITCH_MS && self.usual_ms > 0.0 && dt_ms >= self.usual_ms * HITCH_TIMES;
+            // A slower stretch (a busier place) becomes the usual within some
+            // seconds; a lone long frame hardly moves it.
+            let weight = if hitch { 0.03 } else { 0.1 };
+            self.usual_ms = if self.usual_ms > 0.0 {
+                self.usual_ms * (1.0 - weight) + dt_ms * weight
+            } else {
+                dt_ms
+            };
+            if hitch {
                 self.hitches.push_back(now);
                 self.last_hitch = Some((dt_ms, now));
             }
