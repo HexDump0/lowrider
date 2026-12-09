@@ -6528,7 +6528,11 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                // Summed in u64: in u32 a first vertex near the top wraps, and a
+                // huge draw passes as a tiny span (larp fab4a9d, GPL-3.0).
+                || (u64::from(first) + u64::from(count))
+                    .checked_mul(stride)
+                    .is_none_or(|len| len > u64::from(v.size))
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangle vertices outside their buffer");
