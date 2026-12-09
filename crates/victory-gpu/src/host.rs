@@ -9768,7 +9768,9 @@ impl Host {
         }
         showing.next("the frame meter");
         if status == windows::Win32::Foundation::S_OK {
-            p.panel.frame(p.meter.line_due());
+            let generated = crate::framegen::generated_shown()
+                + p.framegen.as_ref().map_or(0, |fg| fg.generated_count());
+            p.panel.frame(p.meter.line_due(), generated);
             crate::bench::presented(|| {
                 let vram = self.video_memory().map_or(0, |m| m[1]);
                 (vram, panel::process_memory().0)

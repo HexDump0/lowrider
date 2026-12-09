@@ -551,8 +551,19 @@ const MARKS: usize = 5;
 static DIRECT_STATS: [AtomicU64; MARK_US + MARKS - 1] =
     [const { AtomicU64::new(0) }; MARK_US + MARKS - 1];
 
+/// Generated frames the direct path presented, since the start (the panel's
+/// frame generation rate).
+static GENERATED_SHOWN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn generated_shown() -> u64 {
+    GENERATED_SHOWN.load(Ordering::Relaxed)
+}
+
 /// A present of the direct path: `generated` or real, `us` inside `Present`.
 pub(crate) fn direct_presented(generated: bool, us: u64) {
+    if generated {
+        GENERATED_SHOWN.fetch_add(1, Ordering::Relaxed);
+    }
     DIRECT_STATS[if generated { GEN } else { REAL }].fetch_add(1, Ordering::Relaxed);
     DIRECT_STATS[PRESENT_US].fetch_add(us, Ordering::Relaxed);
     DIRECT_STATS[PRESENT_MAX_US].fetch_max(us, Ordering::Relaxed);

@@ -60,7 +60,7 @@ const MODE_COMPACT: u8 = 2;
 const MODE_MENU: u8 = 3;
 /// Just the frame rate.
 const MODE_FPS: u8 = 4;
-const FPS_SIZE: (u32, u32) = (150, 30);
+const FPS_SIZE: (u32, u32) = (170, 30);
 /// The first run's notice, a box at the bottom left.
 const MODE_NOTICE: u8 = 5;
 const NOTICE_SIZE: (u32, u32) = (360, 82);
@@ -615,6 +615,43 @@ fn system_ram() -> (u64, u64, u64, u32) {
 }
 
 /// A counter that stays within six characters: `21914`, `148k`, `12.8M`.
+/// The CPU's package and the GPU's temperatures in degrees C, from the
+/// Linux kernel's sensors (`/sys/class/hwmon`, which Wine shows on Z:);
+/// `None` without such a sensor (Windows, or another kind of chip).
+fn temperatures() -> (Option<f32>, Option<f32>) {
+    static FILES: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
+    let (cpu, gpu) = FILES.get_or_init(|| {
+        let read = |path: &str| std::fs::read_to_string(path).ok().map(|s| s.trim().to_owned());
+        let (mut cpu, mut gpu) = (None, None);
+        for i in 0..32 {
+            let dir = format!("Z:\\sys\\class\\hwmon\\hwmon{i}");
+            let Some(name) = read(&format!("{dir}\\name")) else {
+                continue;
+            };
+            match name.as_str() {
+                // coretemp's first is the package, k10temp's Tctl.
+                "coretemp" | "k10temp" | "zenpower" if cpu.is_none() => {
+                    cpu = Some(format!("{dir}\\temp1_input"));
+                }
+                // The hottest spot where the chip says it (junction), else its edge.
+                "amdgpu" if gpu.is_none() => {
+                    let junction = (1..=3).find(|n| {
+                        read(&format!("{dir}\\temp{n}_label")).as_deref() == Some("junction")
+                    });
+                    gpu = Some(format!("{dir}\\temp{}_input", junction.unwrap_or(1)));
+                }
+                _ => {}
+            }
+        }
+        (cpu, gpu)
+    });
+    let celsius = |path: &Option<String>| {
+        let milli: f32 = std::fs::read_to_string(path.as_ref()?).ok()?.trim().parse().ok()?;
+        Some(milli / 1000.0)
+    };
+    (celsius(cpu), celsius(gpu))
+}
+
 fn count(n: u64) -> String {
     if n < 100_000 {
         n.to_string()
@@ -716,22 +753,23 @@ struct Snapshot {
     low_1pct_fps: f64,
     worst_ms: f64,
     hitches_10s: usize,
-    last_hitch: Option<(f64, u64)>,
     output_size: [u32; 2],
     render_size: [u32; 2],
     upscaler: &'static Upscaler,
-    mode_tag: String,
-    proc_cores: f64,
     sys_cpu_pct: f64,
     c: [f64; COUNTERS],
     dropped: u64,
     vram_used: u64,
     vram_budget: u64,
-    tex_q_due: u64,
     sys_total: u64,
     sys_avail: u64,
     mem_load_pct: u32,
     bars_ms: Vec<f32>,
+    /// Frames shown a second with the generated ones, when frame generation
+    /// made any.
+    fg_fps: Option<f64>,
+    cpu_temp: Option<f32>,
+    gpu_temp: Option<f32>,
 }
 
 struct GdiSurface {
@@ -745,6 +783,7 @@ struct GdiSurface {
     bmp: HBITMAP,
     old_bmp: HGDIOBJ,
     font_big: HFONT,
+    font_small: HFONT,
     font_head: HFONT,
     font_bold: HFONT,
     font_reg: HFONT,
@@ -760,6 +799,7 @@ impl Drop for GdiSurface {
         unsafe {
             let _ = SelectObject(self.dc, self.old_bmp);
             let _ = DeleteObject(self.font_big.into());
+            let _ = DeleteObject(self.font_small.into());
             let _ = DeleteObject(self.font_head.into());
             let _ = DeleteObject(self.font_bold.into());
             let _ = DeleteObject(self.font_reg.into());
@@ -850,10 +890,12 @@ impl GdiSurface {
             let font_bold = make_font(em, FW_BOLD.0 as i32, face);
             let font_head = make_font((em * 6 + 2) / 5, FW_BOLD.0 as i32, face);
             let font_big = make_font((em * 23 + 5) / 10, FW_BOLD.0 as i32, face);
+            let font_small = make_font((em * 4 + 2) / 5, FW_NORMAL.0 as i32, face);
             let unit = |v: u32| ((v as i32 * ten_chars * 2 + 60).div_euclid(120)) as u32;
             let (w, h) = (unit(wide), unit(tall));
             let free = || {
                 let _ = DeleteObject(font_big.into());
+                let _ = DeleteObject(font_small.into());
                 let _ = DeleteObject(font_head.into());
                 let _ = DeleteObject(font_bold.into());
                 let _ = DeleteObject(font_reg.into());
@@ -893,6 +935,7 @@ impl GdiSurface {
                 bmp,
                 old_bmp,
                 font_big,
+                font_small,
                 font_head,
                 font_bold,
                 font_reg,
@@ -1010,46 +1053,114 @@ impl GdiSurface {
             };
             self.fill_rect(x, y, x + 2, gy + gh, col);
         }
-        // Guides over the bars, their frame rates in the gutter to the right.
+        // Guides over the bars, their frame rates in the gutter to the right
+        // (none on a graph too small to label).
         for (ms, label) in [(1000.0 / 30.0, "30"), (100.0, "10")] {
-            if ms < top * 0.97 {
+            if labels && ms < top * 0.97 {
                 let y = y_of(ms);
                 let mut x = gx;
                 while x < gx + gw {
                     self.fill_rect(x, y, (x + 3).min(gx + gw), y + 1, COL_GUIDE);
                     x += 6;
                 }
-                if labels {
-                    self.text(self.font_reg, gx + gw + 3, y - 6, 13, label, COL_FAINT);
-                }
+                self.text(self.font_reg, gx + gw + 3, y - 6, 13, label, COL_FAINT);
             }
         }
     }
 
-    /// A labelled meter on one text row: `label`, a thin bar filled to
-    /// `frac`, and `value` after it.
-    fn meter(&self, x: i32, y: i32, w: i32, label: &str, frac: f64, value: &str, col: COLORREF) {
-        self.text(self.font_reg, x, y, 26, label, COL_DIM);
-        let (bx, bw) = (x + 27, 44);
+    /// `s` in capitals in the small font, spaced out a little: the labels.
+    /// Returns its width in units.
+    fn caps(&self, x: i32, y: i32, max_w: i32, s: &str, col: COLORREF) -> i32 {
+        let mut wide: Vec<u16> = s.to_uppercase().encode_utf16().collect();
+        if wide.is_empty() || max_w <= 0 {
+            return 0;
+        }
+        let extra = (self.ten_chars / 50).max(1);
+        let left = self.px(x);
+        let avail = self.px(x + max_w) - left;
+        let need = text_width(self.dc, self.font_small, &wide) + extra * wide.len() as i32;
+        // SAFETY: valid memory DC and font owned by `self`.
+        unsafe {
+            let _ = SelectObject(self.dc, self.font_small.into());
+            let _ = SetTextColor(self.dc, col);
+            SetTextCharacterExtra(self.dc, extra);
+            let mut r = RECT {
+                left,
+                top: self.px(y),
+                right: left + avail,
+                bottom: self.px(y + 20),
+            };
+            DrawTextW(
+                self.dc,
+                &mut wide,
+                &mut r,
+                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            SetTextCharacterExtra(self.dc, 0);
+        }
+        (need.min(avail) * 60 + self.ten_chars - 1) / self.ten_chars
+    }
+
+    /// One instrument: a label in capitals over a value, its unit after it
+    /// in the small font.
+    fn tile(&self, x: i32, y: i32, w: i32, label: &str, value: &str, unit: &str, col: COLORREF) {
+        self.caps(x, y, w, label, COL_DIM);
+        let used = self.text(self.font_bold, x, y + 9, w, value, col);
+        if !unit.is_empty() {
+            self.text(self.font_small, x + used + 2, y + 11, w - used - 2, unit, COL_DIM);
+        }
+    }
+
+    /// A labelled meter on one line: the label, a thin bar filled to `frac`,
+    /// the value, and a temperature after it when there is one.
+    fn meter(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        label: &str,
+        frac: f64,
+        value: &str,
+        col: COLORREF,
+        temp: Option<f32>,
+    ) {
+        self.caps(x, y + 1, 28, label, COL_DIM);
+        let (bx, bw) = (x + 30, 44);
         self.fill_rect(bx, y + 4, bx + bw, y + 7, COL_METER);
         let filled = (frac.clamp(0.0, 1.0) * f64::from(bw)).round() as i32;
         if filled > 0 {
             self.fill_rect(bx, y + 4, bx + filled, y + 7, col);
         }
-        self.text(self.font_reg, bx + bw + 4, y, w - (bw + 31), value, col);
+        let vx = bx + bw + 5;
+        let used = self.text(self.font_reg, vx, y, 46, value, col);
+        if let Some(t) = temp {
+            let tcol = if t >= 90.0 {
+                COL_RED
+            } else if t >= 80.0 {
+                COL_AMBER
+            } else {
+                COL_DIM
+            };
+            let tx = vx + used.max(24) + 6;
+            self.text(self.font_reg, tx, y, x + w - tx, &format!("{t:.0}\u{b0}C"), tcol);
+        }
     }
 
-    /// `label value` at `x`, the next free place after it (or `x` if there
-    /// is no room before `right`).
+    /// A label in capitals and a value after it on one line; the next place.
     fn pair(&self, x: i32, y: i32, right: i32, label: &str, value: &str, col: COLORREF) -> i32 {
-        let need = 6 * (label.chars().count() + value.chars().count()) as i32 + 4;
-        if x + need > right {
+        self.pair_in(self.font_reg, x, y, right, label, value, col)
+    }
+
+    /// [`Self::pair`] with the value in `font`.
+    fn pair_in(&self, font: HFONT, x: i32, y: i32, right: i32, label: &str, value: &str, col: COLORREF) -> i32 {
+        if x + 30 > right {
             return x;
         }
-        let used = self.text(self.font_reg, x, y, right - x, label, COL_DIM);
+        let used = self.caps(x, y + 1, right - x, label, COL_FAINT);
         let x = x + used + 4;
-        let used = self.text(self.font_reg, x, y, right - x, value, col);
-        x + used + 13
+        let dy = if font == self.font_small { 1 } else { 0 };
+        let used = self.text(font, x, y + dy, right - x, value, col);
+        x + used + 14
     }
 
     fn paint(&self, s: &Snapshot, mode: u8) {
@@ -1063,10 +1174,12 @@ impl GdiSurface {
             },
             COL_BG,
         );
-        let fps_text = if s.fps >= 99.95 {
-            format!("{:.0}", s.fps)
-        } else {
-            format!("{:.1}", s.fps)
+        let rate = |fps: f64| {
+            if fps >= 99.95 {
+                format!("{fps:.0}")
+            } else {
+                format!("{fps:.1}")
+            }
         };
         let ms_text = if s.ms >= 99.5 {
             format!("{:.0} ms", s.ms)
@@ -1075,10 +1188,18 @@ impl GdiSurface {
         };
 
         if mode == MODE_FPS {
-            let used = self.text(self.font_head, 9, 6, 60, &fps_text, COL_TEXT);
-            let x = 9 + used + 3;
-            let used = self.text(self.font_bold, x, 9, 24, "fps", COL_DIM);
-            self.text(self.font_reg, x + used + 9, 9, self.wide - x - used - 18, &ms_text, COL_DIM);
+            let used = self.text(self.font_head, 9, 6, 60, &rate(s.fps), COL_TEXT);
+            let mut x = 9 + used + 4;
+            x += self.caps(x, 10, 30, "fps", COL_DIM) + 10;
+            match s.fg_fps {
+                Some(fg) => {
+                    x += self.caps(x, 10, 20, "fg", COL_DIM) + 4;
+                    self.text(self.font_bold, x, 8, self.wide - x - 9, &rate(fg), COL_CYAN);
+                }
+                None => {
+                    self.text(self.font_reg, x, 8, self.wide - x - 9, &ms_text, COL_DIM);
+                }
+            }
             return;
         }
 
@@ -1103,121 +1224,112 @@ impl GdiSurface {
         } else {
             COL_GREEN
         };
-        let hitch_col = if s.hitches_10s == 0 { COL_TEXT } else { COL_RED };
-        let sizes = |upscaler: &str| {
-            let [ow, oh] = s.output_size;
-            let [rw, rh] = s.render_size;
-            if s.render_size == s.output_size {
-                format!("{ow}x{oh} native")
-            } else {
-                format!("{rw}x{rh} \u{2192} {ow}x{oh} {upscaler}")
-            }
+        let temp_col = |t: Option<f32>| match t {
+            Some(t) if t >= 90.0 => COL_RED,
+            Some(t) if t >= 80.0 => COL_AMBER,
+            _ => COL_TEXT,
         };
-        let fg = crate::framegen::hud_tag().trim_start_matches("FG:").to_ascii_lowercase();
+        let degrees = |t: Option<f32>| t.map_or_else(|| "--".to_owned(), |t| format!("{t:.0}\u{b0}C"));
 
         if mode == MODE_COMPACT {
-            let used = self.text(self.font_head, 9, 4, 54, &fps_text, COL_TEXT);
-            let x = 9 + used + 3;
-            self.text(self.font_bold, x, 7, 24, "fps", COL_DIM);
-            self.text(self.font_reg, 9, 19, 80, &ms_text, COL_DIM);
-            self.graph(s, 100, 5, self.wide - 109, 22, false);
+            let used = self.text(self.font_head, 9, 3, 54, &rate(s.fps), COL_TEXT);
+            self.caps(9 + used + 4, 7, 30, "fps", COL_DIM);
+            let used = self.text(self.font_small, 10, 20, 44, &ms_text, COL_DIM);
+            if let Some(fg) = s.fg_fps {
+                let x = 10 + used + 8;
+                let used = self.caps(x, 20, 16, "fg", COL_DIM);
+                self.text(self.font_small, x + used + 3, 20, 40, &rate(fg), COL_CYAN);
+            }
+            self.graph(s, 104, 5, self.wide - 113, 22, false);
             let right = self.wide - 9;
             let mut x = 9;
-            x = self.pair(x, 31, right, "1%", &format!("{:.1}", s.low_1pct_fps), COL_TEXT);
-            x = self.pair(x, 31, right, "GPU", &format!("{gpu_pct:.0}%"), COL_TEXT);
-            x = self.pair(x, 31, right, "VRAM", &format!("{vram_pct:.0}%"), pct_col(vram_pct, 82.0, 91.0));
-            let _ = self.pair(x, 31, right, "RAM", &format!("{ram_pct:.0}%"), ram_col);
+            x = self.pair(x, 32, right, "1% low", &rate(s.low_1pct_fps), COL_TEXT);
+            x = self.pair(x, 32, right, "cpu", &degrees(s.cpu_temp), temp_col(s.cpu_temp));
+            x = self.pair(x, 32, right, "gpu", &degrees(s.gpu_temp), temp_col(s.gpu_temp));
+            let _ = self.pair(x, 32, right, "vram", &format!("{vram_pct:.0}%"), pct_col(vram_pct, 82.0, 91.0));
             return;
         }
 
-        // ── The readout: the frame rate, large, and the frame time under it ──
-        let used = self.text(self.font_big, 9, 2, 72, &fps_text, COL_TEXT);
-        self.text(self.font_bold, 9 + used + 3, 15, 24, "fps", COL_DIM);
-        self.text(self.font_reg, 10, 32, 80, &ms_text, COL_DIM);
+        // ── The readout: the frame rate, large; the frame time and the
+        // frame generation rate under it ──
+        let used = self.text(self.font_big, 9, 1, 72, &rate(s.fps), COL_TEXT);
+        self.caps(9 + used + 4, 8, 30, "fps", COL_DIM);
+        let used = self.text(self.font_small, 10, 34, 40, &ms_text, COL_DIM);
+        if let Some(fg) = s.fg_fps {
+            let x = 10 + used + 8;
+            let used = self.caps(x, 34, 16, "fg", COL_DIM);
+            self.text(self.font_small, x + used + 3, 34, 88 - x - used, &rate(fg), COL_CYAN);
+        }
 
         // ── The frame-time graph ──
-        let (gx, gw) = (100, 255);
+        let (gx, gw) = (100, 248);
         self.graph(s, gx, 5, gw, 38, true);
 
         // ── Meters ──
-        let mx = gx + gw + 26;
+        let mx = gx + gw + 24;
         let mw = self.wide - mx - 9;
-        self.meter(mx, 3, mw, "CPU", s.sys_cpu_pct / 100.0, &format!("{:.0}%", s.sys_cpu_pct), pct_col(s.sys_cpu_pct, 75.0, 92.0));
-        self.meter(mx, 14, mw, "GPU", gpu_pct / 100.0, &format!("{gpu_pct:.0}%"), COL_CYAN);
+        self.meter(mx, 3, mw, "cpu", s.sys_cpu_pct / 100.0, &format!("{:.0}%", s.sys_cpu_pct), pct_col(s.sys_cpu_pct, 75.0, 92.0), s.cpu_temp);
+        self.meter(mx, 14, mw, "gpu", gpu_pct / 100.0, &format!("{gpu_pct:.0}%"), COL_CYAN, s.gpu_temp);
         self.meter(
             mx,
             25,
             mw,
-            "VRAM",
+            "vram",
             vram_pct / 100.0,
             &format!("{:.1}/{:.1}G", gb(s.vram_used), gb(s.vram_budget)),
             pct_col(vram_pct, 82.0, 91.0),
+            None,
         );
         self.meter(
             mx,
             36,
             mw,
-            "RAM",
+            "ram",
             ram_pct / 100.0,
             &format!("{:.1}/{:.0}G", gb(sys_used), gb(s.sys_total)),
             ram_col,
+            None,
         );
 
         self.fill_rect(9, 51, self.wide - 9, 52, COL_RULE);
 
-        // ── Two lines of what the frame was made of ──
-        let right = self.wide - 9;
-        let mut x = 9;
-        x = self.pair(x, 56, right, "1% low", &format!("{:.1} fps", s.low_1pct_fps), COL_TEXT);
-        x = self.pair(x, 56, right, "worst", &format!("{:.0} ms", s.worst_ms), COL_TEXT);
-        let hitches = match s.last_hitch {
-            Some((ms, ago)) if s.hitches_10s > 0 => format!("{} ({ms:.0} ms, {ago}s ago)", s.hitches_10s),
-            _ => "0".to_owned(),
-        };
-        x = self.pair(x, 56, right, "hitches", &hitches, hitch_col);
-        let _ = self.pair(
-            x,
-            56,
-            right,
-            "cpu",
-            &format!("{:.1} cores", s.proc_cores),
-            COL_TEXT,
-        );
-        let mut x = 9;
-        x = self.pair(x, 68, right, "draws", &count(s.c[9] as u64), COL_TEXT);
-        x = self.pair(
-            x,
-            68,
-            right,
-            "dropped",
-            &count(s.dropped),
-            if s.dropped == 0 { COL_TEXT } else { COL_AMBER },
-        );
-        x = self.pair(x, 68, right, "submit", &format!("{:.1} ms", s.c[0] / 1e3), COL_TEXT);
-        x = self.pair(x, 68, right, "gpu wait", &format!("{:.1} ms", s.c[3] / 1e3), COL_TEXT);
-        let _ = self.pair(
-            x,
-            68,
-            right,
-            "tex",
-            &format!("{} due", count(s.tex_q_due)),
-            if s.tex_q_due > 400 { COL_AMBER } else { COL_TEXT },
-        );
-
-        // ── Footer: what is shown, how, and where it came from ──
-        let foot = format!(
-            "{}  \u{b7}  fg {}  \u{b7}  {}  \u{b7}  VIctory {}",
-            sizes(s.upscaler.name),
-            fg,
-            s.mode_tag,
-            env!("VICTORY_BUILD")
-        );
-        let keys = "F1 menu  F3 hide";
-        let keys_w = 6 * keys.len() as i32;
-        let used = self.text(self.font_reg, 9, 83, right - 9 - keys_w - 12, &foot, COL_FAINT);
-        if 9 + used + 12 + keys_w <= right {
-            self.text(self.font_reg, right - keys_w, 83, keys_w, keys, COL_FAINT);
+        // ── Instruments: what the frames were made of ──
+        let hitches = if s.hitches_10s == 0 { COL_TEXT } else { COL_RED };
+        let tiles: [(&str, String, &str, COLORREF); 7] = [
+            ("1% low", rate(s.low_1pct_fps), "fps", COL_TEXT),
+            ("worst", format!("{:.0}", s.worst_ms), "ms", COL_TEXT),
+            ("hitches", s.hitches_10s.to_string(), "/10s", hitches),
+            ("draws", count(s.c[9] as u64), "", COL_TEXT),
+            ("dropped", count(s.dropped), "", if s.dropped == 0 { COL_TEXT } else { COL_AMBER }),
+            ("submit", format!("{:.1}", s.c[0] / 1e3), "ms", COL_TEXT),
+            ("gpu wait", format!("{:.1}", s.c[3] / 1e3), "ms", COL_TEXT),
+        ];
+        let tw = (self.wide - 18) / tiles.len() as i32;
+        for (i, (label, value, unit, col)) in tiles.iter().enumerate() {
+            let x = 9 + i as i32 * tw;
+            if i > 0 {
+                self.fill_rect(x - 5, 57, x - 4, 77, COL_RULE);
+            }
+            self.tile(x, 56, tw - 8, label, value, unit, *col);
         }
+
+        // ── What is shown and how ──
+        let [ow, oh] = s.output_size;
+        let [rw, rh] = s.render_size;
+        let right = self.wide - 9;
+        let keys = "F1 settings   F3 hide";
+        let keys_w = 5 * keys.len() as i32 + 8;
+        let room = right - keys_w - 10;
+        let mut x = 9;
+        let small = self.font_small;
+        x = self.pair_in(small, x, 86, room, "render", &format!("{rw}x{rh}"), COL_DIM);
+        x = self.pair_in(small, x, 86, room, "output", &format!("{ow}x{oh}"), COL_DIM);
+        if s.render_size != s.output_size {
+            x = self.pair_in(small, x, 86, room, "upscaler", s.upscaler.name, COL_DIM);
+        }
+        let fg = crate::framegen::hud_tag().trim_start_matches("FG:").to_ascii_lowercase();
+        let _ = self.pair_in(small, x, 86, room, "frame gen", &fg, COL_DIM);
+        self.caps(right - keys_w, 87, keys_w, keys, COL_FAINT);
     }
 
     /// What a first run is doing and what happens next.
@@ -1698,6 +1810,14 @@ pub(super) struct Panel {
     notice: Option<(GpuHud, u64)>,
     keys: Hotkeys,
     menu_keys: MenuKeys,
+    /// Draws so far at the last present (the world-drawn signal).
+    drawn: u64,
+    /// Generated frames shown so far, now and when the window began.
+    generated: u64,
+    generated_before: u64,
+    /// The last temperatures read, and when.
+    temps: (Option<f32>, Option<f32>),
+    temps_at: Option<Instant>,
 }
 
 impl Panel {
@@ -1723,10 +1843,19 @@ impl Panel {
             notice: None,
             keys: Hotkeys::default(),
             menu_keys: MenuKeys::default(),
+            drawn: 0,
+            generated: 0,
+            generated_before: 0,
+            temps: (None, None),
+            temps_at: None,
         }
     }
 
-    pub(super) fn frame(&mut self, line: bool) {
+    pub(super) fn frame(&mut self, line: bool, generated: u64) {
+        let drawn = crate::draw::drawn();
+        victory_core::bench::note_frame(drawn.saturating_sub(self.drawn));
+        self.drawn = drawn;
+        self.generated = generated;
         self.keys.poll();
         self.menu_keys.poll();
         if menu_open() {
@@ -1745,6 +1874,7 @@ impl Panel {
             self.worst = 0.0;
             self.before = Counters::now();
             self.cpu.sample(now);
+            self.generated_before = generated;
             self.frames = 0;
         }
         let dt_ms = now.saturating_duration_since(self.last).as_secs_f64() * 1e3;
@@ -1796,13 +1926,14 @@ impl Panel {
 
         let [vram_budget, vram_used, _, _] = host.video_memory().unwrap_or_default();
         let (sys_total, sys_avail, _, mem_load_pct) = system_ram();
-        let tex_q_due = crate::draw::HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
+        let shown_generated = self.generated.saturating_sub(self.generated_before);
+        self.generated_before = self.generated;
+        let fg_fps = (shown_generated > 0).then(|| fps + shown_generated as f64 / secs);
+        if self.temps_at.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1)) {
+            self.temps = temperatures();
+            self.temps_at = Some(now);
+        }
 
-        let mode_tag = if crate::pipeline::builder_runs() {
-            "xmem RT".to_owned()
-        } else {
-            "xmem".to_owned()
-        };
         let upscaler = upscaler();
 
         let bars_start = self.frame_times_ms.len().saturating_sub(GRAPH_BARS);
@@ -1819,24 +1950,21 @@ impl Panel {
             low_1pct_fps,
             worst_ms: self.worst.max(ms),
             hitches_10s: self.hitches.len(),
-            last_hitch: self
-                .last_hitch
-                .map(|(hms, at)| (hms, now.saturating_duration_since(at).as_secs())),
             output_size: self.output_size,
             render_size: upscaler.render_size(self.output_size),
             upscaler,
-            mode_tag,
-            proc_cores: self.cpu.proc_cores,
             sys_cpu_pct: self.cpu.sys_pct,
             c,
             dropped: crate::draw::dropped_now(),
             vram_used,
             vram_budget,
-            tex_q_due,
             sys_total,
             sys_avail,
             mem_load_pct,
             bars_ms,
+            fg_fps,
+            cpu_temp: self.temps.0,
+            gpu_temp: self.temps.1,
         });
         self.changed = true;
         self.since = now;
@@ -2030,7 +2158,6 @@ mod tests {
             low_1pct_fps: if stress { 4.1 } else { 6.2 },
             worst_ms: if stress { 1250.3 } else { 238.5 },
             hitches_10s: if stress { 120 } else { 2 },
-            last_hitch: Some(if stress { (1250.0, 3) } else { (239.0, 4) }),
             output_size: if stress { [3840, 2160] } else { [1920, 1080] },
             render_size: if stress { [1920, 1080] } else { [1280, 720] },
             upscaler: if stress {
@@ -2044,18 +2171,18 @@ mod tests {
                     name: "FSR 3",
                 }
             },
-            mode_tag: "xmem RT".to_owned(),
-            proc_cores: if stress { 15.6 } else { 4.1 },
             sys_cpu_pct: if stress { 99.0 } else { 80.0 },
             c,
             dropped: if stress { 1834 } else { 0 },
             vram_used: g(if stress { 23.41 } else { 6.12 }),
             vram_budget: g(if stress { 23.98 } else { 7.21 }),
-            tex_q_due: if stress { 12_045 } else { 1 },
             sys_total: g(if stress { 62.7 } else { 15.5 }),
             sys_avail: g(if stress { 1.52 } else { 3.4 }),
             mem_load_pct: if stress { 97 } else { 78 },
             bars_ms: bars,
+            fg_fps: if stress { None } else { Some(17.1) },
+            cpu_temp: Some(if stress { 93.0 } else { 62.0 }),
+            gpu_temp: Some(if stress { 84.0 } else { 71.0 }),
         }
     }
 
