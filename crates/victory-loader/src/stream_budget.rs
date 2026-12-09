@@ -57,10 +57,24 @@ pub fn asked_mb() -> Option<u64> {
     mb
 }
 
+/// Categories of 64 MiB or less keep the title's budget. On Series S the
+/// small ones (5..8) are 16, 8, 16 and 1 MiB, on Series X 64, 8, 64 and 1 MiB,
+/// while the world's are 80 MiB and up: lowered with the pool, the small ones
+/// starve what the map and the interface stream (a map that never finishes
+/// loading) for very little memory saved. Found by jaxe (MrEikka/jaxe,
+/// GPL-3.0-or-later, `crates/jaxe-gpu/src/pager.rs` `SMALL_CATEGORY`).
+const SMALL_CATEGORY: u64 = 64 << 20;
+
 /// The budgets of the categories, `own` lowered in the ratio of `asked` to
-/// the pool's `pool`, each a multiple of 64 KiB.
+/// the pool's `pool`, each a multiple of 64 KiB; a small one
+/// ([`SMALL_CATEGORY`]) as it is.
 fn lowered(own: &[u64; CATEGORIES], asked: u64, pool: u64) -> [u64; CATEGORIES] {
-    own.map(|c| ((u128::from(c) * u128::from(asked) / u128::from(pool)) as u64) & !0xffff)
+    own.map(|c| {
+        if c <= SMALL_CATEGORY || pool == 0 {
+            return c;
+        }
+        ((u128::from(c) * u128::from(asked) / u128::from(pool)) as u64) & !0xffff
+    })
 }
 
 /// Called by the stub at the entry of `xmem_pager_init`, before it runs; does
@@ -221,7 +235,18 @@ mod tests {
         assert_eq!(after[2], 0);
         assert_eq!(after[3] % 0x10000, 0);
         assert!(after[3] <= (100 * mib + 12345) / 2);
-        assert_eq!(after[9], 0);
+        assert_eq!(after[9], 1);
+    }
+
+    #[test]
+    fn small_categories_keep_the_title_budget() {
+        let mib = 1u64 << 20;
+        // Series S, 3,977 MiB lowered to 3,000.
+        let own = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|m: u64| m * mib);
+        let after = lowered(&own, 3000 * mib, 3977 * mib);
+        assert!(after[0] < own[0] && after[4] < own[4]);
+        assert_eq!(&after[5..], &own[5..]);
+        assert_eq!(lowered(&[64 * mib; CATEGORIES], 1, 2)[0], 64 * mib);
     }
 
     #[test]
