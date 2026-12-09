@@ -432,6 +432,10 @@ pub fn run(
         // without it): real speed below 15 frames a second.
         // SAFETY: as above.
         unsafe { victory_loader::game_step::apply_asked(image.base(), size) };
+        // The title's physics in short steps (VICTORY_PHYSICS_SUBSTEP_MS, off
+        // without it): boats calm at a long frame step.
+        // SAFETY: as above.
+        unsafe { victory_loader::physics_substep::apply_asked(image.base(), size) };
         // SAFETY: as above.
         unsafe { victory_loader::call_trace::apply_asked(image.base(), size) };
     }

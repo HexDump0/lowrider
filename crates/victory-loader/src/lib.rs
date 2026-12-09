@@ -46,6 +46,8 @@ pub mod resolve;
 mod stacks;
 #[cfg(windows)]
 pub mod game_step;
+#[cfg(windows)]
+pub mod physics_substep;
 pub mod call_trace;
 #[cfg(windows)]
 pub mod stream_budget;
