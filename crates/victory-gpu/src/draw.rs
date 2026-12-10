@@ -1460,7 +1460,17 @@ fn heap_buffer_pass(
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        // `VICTORY_HEAP_LOOKS=lean`: while this look makes the slot, the
+        // slot is not named among the changed by its own making.
+        let lean = crate::descriptor::host::looks_lean();
+        if lean {
+            crate::descriptor::host::set_pass_making(std::ptr::from_ref(host) as usize, index);
+        }
+        let view = host.mirror(index, heap.handle(index)?, true);
+        if lean {
+            crate::descriptor::host::clear_pass_making();
+        }
+        let view = view?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
