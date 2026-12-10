@@ -130,7 +130,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, emulate_mesh, host_bvh, host_settings, quad_guard_on, set_emulate_mesh,
+    DEAD_MARK, DEAD_MARKS, MESH_VS_COUNTS, emulate_mesh, host_bvh, host_settings, mesh_vs_on,
+    quad_guard_on, set_emulate_mesh,
     host_min_wave, set_host_bvh, set_host_gcn_legacy, set_host_max_wave, set_host_min_wave,
     set_host_rdna,
     set_thread_max_wave, with_mesh_keep,
@@ -489,6 +490,29 @@ pub struct MeshEmulation {
     pub max_vertices: u32,
     pub max_primitives: u32,
     pub group_stride_bytes: u32,
+    /// The mesh program as the vertex shader of its indexed draw
+    /// (`VICTORY_MESH_VS`, [`lower::mesh_vs_on`]): when its threads never
+    /// meet and it writes no memory, a second compute half that writes only
+    /// the indices and each slot's group id, and the program itself as the
+    /// vertex shader. The host takes this pair where it can (the pipeline's
+    /// root signature holds both stages' bindings) and the pair above
+    /// otherwise.
+    pub vs_mesh: Option<MeshAsVs>,
+}
+
+/// [`MeshEmulation::vs_mesh`]: a group slot is [`MeshAsVs::SLOT_BYTES`], its
+/// group id; the indices are as the other pair's (`slot * max_vertices +
+/// vertex`), and the vertex shader finds its slot and vertex from
+/// `SV_VertexID` and its group id in the slot (`t0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshAsVs {
+    pub cs_dxil: Vec<u8>,
+    pub vs_dxil: Vec<u8>,
+}
+
+impl MeshAsVs {
+    /// Bytes of a group slot: the group id the vertex shader reads.
+    pub const SLOT_BYTES: u32 = 4;
 }
 
 impl MeshEmulation {
@@ -3286,6 +3310,145 @@ mod tests {
                 }
             }
             eprintln!("{label}: emulated mesh triangles drew");
+            ran += 1;
+        }
+        if ran == 0 {
+            eprintln!("no SM 6.6 device; skipped");
+        }
+    }
+
+    /// Mesh as vertex shader (`lower::mesh_vs_on`): the triangle program's
+    /// threads never meet, so it also translates to an index-only compute
+    /// half and to itself as the vertex shader of the indexed draw; both pass
+    /// dxil.dll where there is one, and the pair draws the triangle as the
+    /// usual pair does (culled: nothing), by group id and by the counter.
+    #[test]
+    #[cfg(windows)]
+    fn emulated_mesh_as_vertex_shader_draws_on_the_host() {
+        use super::host::{Draw, EmulatedDraw, Host};
+        use windows::Win32::Graphics::Direct3D12::*;
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ps = constant_color();
+        let view = |kind, register, visibility| D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: register,
+                    RegisterSpace: super::MESH_EMU_SPACE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            ShaderVisibility: visibility,
+        };
+        let constants = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: super::MESH_EMU_SPACE,
+                    Num32BitValues: 4,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let translate = |prim| {
+            super::lower::TEST_MESH_VS.set(true);
+            let ms = emulated(|| triangle_mesh(prim));
+            super::lower::TEST_MESH_VS.set(false);
+            ms.unwrap_or_else(|e| panic!("{prim:#x}: {e}"))
+        };
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        )
+        .ok();
+        for prim in [TRIANGLE, TRIANGLE | EDGE_FLAGS | CULL] {
+            let ms = translate(prim);
+            let pair = ms.mesh_emulation.as_ref().and_then(|e| e.vs_mesh.clone());
+            let pair = pair.unwrap_or_else(|| panic!("{prim:#x}: no mesh-as-vertex-shader pair"));
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut pair.cs_dxil.clone())
+                    .unwrap_or_else(|e| panic!("{prim:#x}, index-only compute half: {e}"));
+                v.validate(&mut pair.vs_dxil.clone())
+                    .unwrap_or_else(|e| panic!("{prim:#x}, mesh as vertex shader: {e}"));
+            }
+        }
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            for (prim, culled) in [(TRIANGLE, false), (TRIANGLE | EDGE_FLAGS | CULL, true)] {
+                let ms = translate(prim);
+                let emu = ms.mesh_emulation.clone().unwrap();
+                let pair = emu.vs_mesh.clone().unwrap();
+                let slots = MeshEmulation {
+                    group_stride_bytes: MeshAsVs::SLOT_BYTES,
+                    ..emu.clone()
+                };
+                let cs_root = host
+                    .root_signature_with(
+                        &[(&ms, D3D12_SHADER_VISIBILITY_ALL)],
+                        &[
+                            constants,
+                            view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, D3D12_SHADER_VISIBILITY_ALL),
+                            view(D3D12_ROOT_PARAMETER_TYPE_UAV, 1, D3D12_SHADER_VISIBILITY_ALL),
+                        ],
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: compute root: {e}"));
+                let cs = host
+                    .compute_pipeline_with(&cs_root, &pair.cs_dxil)
+                    .unwrap_or_else(|e| panic!("{label}: index-only compute half: {e}"));
+                // The program's own bindings (none past its user data) and `t0`.
+                let root = host
+                    .root_signature_with(
+                        &[(&ms, D3D12_SHADER_VISIBILITY_VERTEX)],
+                        &[view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, D3D12_SHADER_VISIBILITY_VERTEX)],
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: draw root: {e}"));
+                let pso = host
+                    .pipeline_with(&root, &pair.vs_dxil, &ps)
+                    .unwrap_or_else(|e| panic!("{label}: mesh as vertex shader: {e}"));
+                for counted in [false, true] {
+                    let texels = host
+                        .draw_emulated_mesh(
+                            &root,
+                            &pso,
+                            &Draw {
+                                roots: vec![],
+                                textures: &[],
+                                samplers: &[],
+                                vertices: &[],
+                                stride: 0,
+                                size: (16, 16),
+                                mesh_groups: 0,
+                            },
+                            &EmulatedDraw {
+                                root: &cs_root,
+                                pso: &cs,
+                                params: [1, 2, 3],
+                                vs_param: 1,
+                                groups: 3,
+                                counted,
+                                indexed: true,
+                                emulation: &slots,
+                            },
+                        )
+                        .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                    let lit = texels.iter().filter(|t| t[3] != 0.0).count();
+                    if culled {
+                        assert_eq!(lit, 0, "{label}, {prim:#x}: a culled triangle lit texels");
+                        continue;
+                    }
+                    assert!(
+                        texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
+                        "{label}, {prim:#x}, counted {counted}: {lit} of 256 texels lit"
+                    );
+                }
+            }
+            eprintln!("{label}: mesh as vertex shader drew");
             ran += 1;
         }
         if ran == 0 {

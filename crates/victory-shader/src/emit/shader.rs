@@ -471,6 +471,10 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Threads meet (group memory, a barrier, a wave or quad operation, an
+    /// atomic) or memory is written: such a mesh program cannot run as the
+    /// vertex shader of its draw (`lower::mesh_vs_on`).
+    pub meets: bool,
 }
 
 impl Shader {
@@ -531,6 +535,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            meets: false,
         }
     }
 
@@ -543,6 +548,7 @@ impl Shader {
         let arr = self.m.array(self.lds_dwords, self.t.i32);
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
+        self.meets = true;
         g
     }
 
@@ -556,6 +562,10 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        self.meets |= ["wave", "quad", "barrier", "atomic", "bufferUpdateCounter"]
+            .iter()
+            .any(|p| name.starts_with(p))
+            || name.contains("Store");
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);

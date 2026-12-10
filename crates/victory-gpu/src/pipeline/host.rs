@@ -760,6 +760,26 @@ fn emulated_mesh(
     g: Option<&GraphicsState>,
     aniso_point_mip_supported: bool,
 ) -> Option<HostPipeline> {
+    // Mesh as vertex shader (`VICTORY_MESH_VS`) where the program has the
+    // pair and the draw is indexed; the usual pair where that is refused.
+    if victory_shader::emit::mesh_vs_on() && crate::host::mesh_indexed() {
+        if let Some(p) = emulated_mesh_with(shaders, ms, ps, g, aniso_point_mip_supported, true) {
+            return Some(p);
+        }
+    }
+    emulated_mesh_with(shaders, ms, ps, g, aniso_point_mip_supported, false)
+}
+
+/// [`emulated_mesh`]; `as_vs`: with the program's mesh-as-vertex-shader pair
+/// (`MeshEmulation::vs_mesh`), `None` when it has none or it is refused.
+fn emulated_mesh_with(
+    shaders: &[Arc<Shader>],
+    ms: &Arc<Shader>,
+    ps: Option<&Arc<Shader>>,
+    g: Option<&GraphicsState>,
+    aniso_point_mip_supported: bool,
+    as_vs: bool,
+) -> Option<HostPipeline> {
     let host = host()?;
     let t = ms.translated()?;
     // The program again with only what the pixel shader reads kept
@@ -793,6 +813,11 @@ fn emulated_mesh(
     let cs_host = pruned.as_ref().unwrap_or(&t.host);
     let Some(emu) = cs_host.mesh_emulation.as_ref() else {
         return refuse("an emulated mesh program without its vertex shader", shaders);
+    };
+    let vs_mesh = if as_vs {
+        Some(emu.vs_mesh.as_ref()?)
+    } else {
+        None
     };
     let Some(g) = g else {
         return refuse("graphics state not kept (plain description)", shaders);
@@ -830,9 +855,10 @@ fn emulated_mesh(
         }
     };
     drop(ranges);
+    let cs_dxil = vs_mesh.map_or(&cs_host.dxil, |m| &m.cs_dxil);
     let cs_code = D3D12_SHADER_BYTECODE {
-        pShaderBytecode: cs_host.dxil.as_ptr().cast(),
-        BytecodeLength: cs_host.dxil.len(),
+        pShaderBytecode: cs_dxil.as_ptr().cast(),
+        BytecodeLength: cs_dxil.len(),
     };
     let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: a borrowed pointer the description never releases.
@@ -870,6 +896,18 @@ fn emulated_mesh(
     let vs_param = params.len() as u32;
     params.push(mesh_emu_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, D3D12_SHADER_VISIBILITY_VERTEX));
     let mut bound = Vec::new();
+    // Mesh as vertex shader: it binds the program's views, as the compute
+    // half does.
+    if vs_mesh.is_some() {
+        bound.push(stage_params(
+            ms,
+            D3D12_SHADER_VISIBILITY_VERTEX,
+            aniso_point_mip_supported,
+            &mut params,
+            &mut ranges,
+            &mut samplers,
+        )?);
+    }
     if let Some(ps) = ps {
         bound.push(stage_params(
             ps,
@@ -890,7 +928,10 @@ fn emulated_mesh(
     drop(ranges);
     let depth_bounds = g.depth_bounds && host.depth_bounds();
     let state = g.describe();
-    let indexed_vs = emu.vs_indexed_dxil.as_ref().filter(|_| crate::host::mesh_indexed());
+    let indexed_vs = match vs_mesh {
+        Some(m) => Some(&m.vs_dxil),
+        None => emu.vs_indexed_dxil.as_ref().filter(|_| crate::host::mesh_indexed()),
+    };
     let vs_dxil = indexed_vs.unwrap_or(&emu.vs_dxil);
     let vs = D3D12_SHADER_BYTECODE {
         pShaderBytecode: vs_dxil.as_ptr().cast(),
@@ -952,10 +993,16 @@ fn emulated_mesh(
             return None;
         }
     };
+    let group_stride_bytes = if vs_mesh.is_some() {
+        victory_shader::emit::MeshAsVs::SLOT_BYTES
+    } else {
+        emu.group_stride_bytes
+    };
     tracing::info!(
         ?shaders,
-        group_bytes = emu.group_stride_bytes,
+        group_bytes = group_stride_bytes,
         primitives = emu.max_primitives,
+        as_vs = vs_mesh.is_some(),
         "host emulated mesh pipeline"
     );
     crate::host::name(&cs_pso, || format!("{shaders:?} (emulated mesh compute)"));
@@ -985,7 +1032,7 @@ fn emulated_mesh(
             meta_param,
             vs_param,
             max_primitives: emu.max_primitives,
-            group_stride_bytes: emu.group_stride_bytes,
+            group_stride_bytes,
             indexed: indexed_vs.is_some(),
         })),
         name: format!("{shaders:?}"),

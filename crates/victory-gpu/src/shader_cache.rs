@@ -145,6 +145,10 @@ fn build() -> [u8; 32] {
         // shaders): likewise only when on.
         if victory_shader::emit::emulate_mesh() {
             bytes.extend_from_slice(b"mesh emulated\0");
+            // With the mesh-as-vertex-shader pair (`VICTORY_MESH_VS`).
+            if victory_shader::emit::mesh_vs_on() {
+                bytes.extend_from_slice(b"mesh as vertex shader\0");
+            }
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
@@ -493,10 +497,22 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
                 word(&mut out, vs.len() as u32);
                 out.extend(vs);
             }
+            // Mesh as vertex shader (`VICTORY_MESH_VS`), after the rest:
+            // entries without it read as before.
+            if let Some(m) = &e.vs_mesh {
+                word(&mut out, MESH_AS_VS);
+                for code in [&m.cs_dxil, &m.vs_dxil] {
+                    word(&mut out, code.len() as u32);
+                    out.extend(code);
+                }
+            }
         }
     }
     out
 }
+
+/// Marks an entry's mesh-as-vertex-shader pair (`MeshEmulation::vs_mesh`).
+const MESH_AS_VS: u32 = 0x5356_534d;
 
 /// The shader and the build of the translator that made it.
 fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
@@ -578,9 +594,22 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             max_primitives: r.word()?,
             group_stride_bytes: r.word()?,
             vs_indexed_dxil: if tag == 2 { Some(r.list()?) } else { None },
+            vs_mesh: None,
         }),
         _ => return None,
     };
+    let mut mesh_emulation = mesh_emulation;
+    if let Some(e) = mesh_emulation.as_mut()
+        && !r.0.is_empty()
+    {
+        if r.word()? != MESH_AS_VS {
+            return None;
+        }
+        e.vs_mesh = Some(victory_shader::emit::MeshAsVs {
+            cs_dxil: r.list()?,
+            vs_dxil: r.list()?,
+        });
+    }
     r.0.is_empty().then_some((
         HostShader {
             stage,
