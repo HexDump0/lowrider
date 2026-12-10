@@ -340,16 +340,34 @@ fn one_dim() -> bool {
     })
 }
 
+/// Whether the batched clamp (`batch::SOURCE`) pre-sums each group and
+/// charges it with one CAS when it fits whole, telling refusals from
+/// group thread 0 alone instead of a global atomic per refused record
+/// (`VICTORY_CLAMP_GROUP_CAS=1`; off by default). Ported from
+/// sousa-larp f38615a's clamp rewrite. Which records fit is unchanged
+/// (the batched clamp's own tests compare it against the clamp of one
+/// execution). The clamp pipelines are compiled per process in
+/// `make_from`, not kept in the shader cache, so no cache key names it.
+fn group_cas() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_CLAMP_GROUP_CAS");
+        tracing::info!(on, "the batched clamp charges a group with one CAS (VICTORY_CLAMP_GROUP_CAS)");
+        on
+    })
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let parallel = true;
     let source = &format!(
-        "#define WIDEST {}u\n#define REST {}\n#define PREFIX {}\n#define ONE_DIM {}\n{source}",
+        "#define WIDEST {}u\n#define REST {}\n#define PREFIX {}\n#define ONE_DIM {}\n#define GROUP_CAS {}\n{source}",
         widest(amd(device)),
         REST,
         u8::from(parallel),
-        u32::from(one_dim())
+        u32::from(one_dim()),
+        u8::from(group_cas())
     );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;

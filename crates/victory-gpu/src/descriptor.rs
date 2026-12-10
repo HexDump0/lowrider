@@ -357,6 +357,7 @@ pub(crate) fn sync_line(frames: f64) {
     crate::records::line(frames);
     crate::slotfree::line(frames);
     crate::draw::in_place_indirect_line(frames);
+    crate::query::begins_line(frames);
     let [twins, moved, lost] =
         [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
