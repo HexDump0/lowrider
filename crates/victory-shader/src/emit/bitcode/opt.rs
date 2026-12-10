@@ -28,6 +28,16 @@
 //!   cannot tell which).
 //! - [`DOM_LOADS`] extends this to raw SRV loads across dominated blocks when
 //!   every path from the first load is free of writes and barriers.
+//! - [`BARRIERS`]: a barrier whose fence bits an earlier barrier in the same
+//!   block already covered, with nothing between them that reads or writes
+//!   memory or another lane, is left out; so is a read-after-read barrier
+//!   between two shared-memory reads that a covering group+TGSM barrier
+//!   already fences on both sides (or that only a return follows).
+//! - [`CFG`]: the block graph is tidied: a conditional branch to one target
+//!   goes there, a block only one unconditional jump leads into is joined
+//!   to it (its joins giving their incoming values), and jumps over empty
+//!   blocks are threaded to where they land. The values computed are the
+//!   same; only the path changes.
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -65,12 +75,24 @@ pub(crate) const WIDE: u32 = 64;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
 /// every path preserves its memory. Opt in until replay timings are available.
 pub(crate) const DOM_LOADS: u32 = 128;
+/// Redundant `dx.op.barrier` elimination within a block: a barrier covered
+/// by the barrier before it, and a read-after-read barrier between shared
+/// reads fenced on both sides. From victory-low-end aaa9fe2
+/// (GPL-3.0-or-later), adapted to this module; opt in.
+pub(crate) const BARRIERS: u32 = 1024;
+/// CFG simplification: fold a conditional branch whose sides are one
+/// block, join a block only one unconditional jump leads into to that
+/// block, and thread jumps over empty phi-free blocks. From larp 3cc1517
+/// (GPL-3.0-or-later; their dead-instruction pre-clean before threading
+/// is not ported). Opt in.
+pub(crate) const CFG: u32 = 256;
 /// The passes over the module.
-pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
+pub(crate) const MODULE: u32 =
+    DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | BARRIERS | CFG;
 /// Every pass.
 pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
-/// The established passes. WIDE and DOM_LOADS can be compared separately.
-pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
+/// The established passes. WIDE, DOM_LOADS, BARRIERS and CFG can be compared separately.
+pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS | BARRIERS | CFG);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -447,7 +469,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS | CFG) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -457,10 +479,16 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
+                if passes & CFG != 0 {
+                    changed |= self.simplify_cfg(None);
+                }
                 if !changed {
                     break;
                 }
             }
+        }
+        if passes & BARRIERS != 0 {
+            self.barriers();
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -1480,6 +1508,640 @@ impl Module {
         true
     }
 
+    /// Whether `ptr` addresses shared memory (space 3), through the
+    /// element pointers (`Op::Gep`) and bitcasts the lowering puts between
+    /// a shared global and a load of it.
+    fn is_shared_ptr(&self, mut ptr: V) -> bool {
+        loop {
+            match ptr {
+                V::Global(g) => return self.globals[g as usize].space == 3,
+                V::Inst(j) => match &self.insts[j as usize].op {
+                    Op::Gep(_, base, _) => ptr = *base,
+                    Op::Cast(Cast::Bitcast, x) => ptr = *x,
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+    }
+
+    /// The mode of instruction `i` if it is a void `dx.op.barrier` call with
+    /// a constant mode.
+    fn barrier_mode(&self, i: u32) -> Option<u64> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize].name != "dx.op.barrier"
+            || args.len() != 2
+            || !self.is_void(self.insts[i as usize].ty)
+            || self.int_k(args[0]).map(|(_, op)| op) != Some(80)
+        {
+            return None;
+        }
+        self.int_k(args[1]).map(|(_, mode)| mode)
+    }
+
+    /// [`BARRIERS`]: within a block, leaves out a barrier whose mode the
+    /// previous barrier's mode already covers when nothing between them
+    /// reads or writes memory or another lane, and a read-after-read
+    /// barrier between shared reads when a covering group+TGSM barrier
+    /// (`mode & 9 == 9`) fences it on the left and a covering one (or the
+    /// return, for a group mode without UAV bits) fences it on the right.
+    /// Any store, atomic, other load, or call with an effect resets the
+    /// tracking, so what is dropped was fenced by a barrier that stays.
+    /// From victory-low-end aaa9fe2 (GPL-3.0-or-later).
+    fn barriers(&mut self) -> bool {
+        #[derive(Clone, Copy)]
+        enum Rar {
+            None,
+            AfterAnchor {
+                anchor: u64,
+                saw: bool,
+            },
+            AfterMid {
+                anchor: u64,
+                mid: u64,
+                mid_pos: usize,
+                saw: bool,
+            },
+            /// After the mid barrier and a shared read, only stores that
+            /// write a result out have run (`on_non_lds_sink_store` in the
+            /// source): the mid barrier leaves if the block returns.
+            TailBeforeRet {
+                mid_pos: usize,
+            },
+        }
+        let effects = self.effects();
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept: Vec<u32> = Vec::with_capacity(body.len());
+            let mut adj: Option<u64> = None;
+            let mut rar = Rar::None;
+            let mut dropped = false;
+            for &i in &body {
+                if let Some(mode) = self.barrier_mode(i) {
+                    if let Some(prev) = adj
+                        && (prev & mode) == mode
+                    {
+                        changed = true;
+                        dropped = true;
+                        continue;
+                    }
+                    let next_pos = kept.len();
+                    rar = match rar {
+                        Rar::AfterAnchor {
+                            anchor,
+                            saw: true,
+                        } if (mode & 9) != 0 && (anchor & mode) == mode => Rar::AfterMid {
+                            anchor,
+                            mid: mode,
+                            mid_pos: next_pos,
+                            saw: false,
+                        },
+                        Rar::AfterMid {
+                            anchor,
+                            mid,
+                            mid_pos,
+                            saw: true,
+                        } => {
+                            if (mode & 9) == 9 && (mode & mid) == mid {
+                                kept[mid_pos] = u32::MAX;
+                                changed = true;
+                                dropped = true;
+                                if (anchor & mode) == mode {
+                                    Rar::AfterMid {
+                                        anchor,
+                                        mid: mode,
+                                        mid_pos: next_pos,
+                                        saw: false,
+                                    }
+                                } else {
+                                    Rar::AfterAnchor {
+                                        anchor: mode,
+                                        saw: false,
+                                    }
+                                }
+                            } else if (mid & 9) == 9 && (mode & 9) != 0 && (mid & mode) == mode {
+                                Rar::AfterMid {
+                                    anchor: mid,
+                                    mid: mode,
+                                    mid_pos: next_pos,
+                                    saw: false,
+                                }
+                            } else if (mode & 9) == 9 {
+                                Rar::AfterAnchor {
+                                    anchor: mode,
+                                    saw: false,
+                                }
+                            } else {
+                                Rar::None
+                            }
+                        }
+                        _ if (mode & 9) == 9 => Rar::AfterAnchor {
+                            anchor: mode,
+                            saw: false,
+                        },
+                        _ => Rar::None,
+                    };
+                    adj = Some(mode);
+                    kept.push(i);
+                    continue;
+                }
+                kept.push(i);
+                match &self.insts[i as usize].op {
+                    Op::Load(ptr) => {
+                        adj = None;
+                        if self.is_shared_ptr(*ptr) {
+                            match &mut rar {
+                                Rar::AfterAnchor { saw, .. } | Rar::AfterMid { saw, .. } => {
+                                    *saw = true;
+                                }
+                                Rar::None | Rar::TailBeforeRet { .. } => {}
+                            }
+                        } else {
+                            rar = Rar::None;
+                        }
+                    }
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                        adj = None;
+                        rar = Rar::None;
+                    }
+                    Op::Call(f, _) => {
+                        // A pure call (ReadNone) reads no memory and waits
+                        // for no lane. A non-atomic output or UAV store
+                        // after the shared reads keeps the return case
+                        // alive. Anything else ends both trackings.
+                        let name = self.funcs[*f as usize]
+                            .name
+                            .strip_prefix("dx.op.")
+                            .unwrap_or(&self.funcs[*f as usize].name);
+                        let sink_store = effects[*f as usize] == Effect::Writes
+                            && !name.starts_with("atomic")
+                            && !name.contains("kill")
+                            && !name.contains("discard")
+                            && !name.contains("barrier");
+                        if sink_store {
+                            adj = None;
+                            rar = match rar {
+                                Rar::AfterMid {
+                                    mid,
+                                    mid_pos,
+                                    saw: true,
+                                    ..
+                                } if (mid & 1) != 0 && mid & !(1 | 8) == 0 => {
+                                    Rar::TailBeforeRet { mid_pos }
+                                }
+                                Rar::TailBeforeRet { mid_pos } => {
+                                    Rar::TailBeforeRet { mid_pos }
+                                }
+                                _ => Rar::None,
+                            };
+                        } else if effects[*f as usize] != Effect::Pure
+                            || self.funcs[*f as usize].attr != Some(Attr::ReadNone)
+                        {
+                            adj = None;
+                            rar = Rar::None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                let mid_pos = match rar {
+                    Rar::AfterMid {
+                        mid,
+                        mid_pos,
+                        saw: true,
+                        ..
+                    } if (mid & 1) != 0 && mid & !(1 | 8) == 0 => Some(mid_pos),
+                    Rar::TailBeforeRet { mid_pos } => Some(mid_pos),
+                    _ => None,
+                };
+                if let Some(mid_pos) = mid_pos
+                    && kept[mid_pos] != u32::MAX
+                {
+                    kept[mid_pos] = u32::MAX;
+                    dropped = true;
+                    changed = true;
+                }
+            }
+            if dropped {
+                kept.retain(|&id| id != u32::MAX);
+            }
+            self.blocks[b].body = kept;
+        }
+        changed
+    }
+
+    /// Simplifies the CFG in place by folding identical-target conditional
+    /// branches (`CondBr(_, t, t)` -> `Br(t)`), threading empty phi-free
+    /// trampolines into phi-free targets, and coalescing single-predecessor
+    /// unconditional chains (`a: Br(b)` into `a`).
+    fn simplify_cfg(&mut self, reached: Option<Vec<bool>>) -> bool {
+        let n = self.blocks.len();
+        if n <= 1 {
+            return false;
+        }
+        let mut reached = reached.unwrap_or_else(|| self.reached());
+        let mut pred_count = vec![0usize; n];
+        for b in 0..n {
+            if !reached[b] {
+                continue;
+            }
+            for &s in successors(self.blocks[b].term).iter() {
+                pred_count[s] += 1;
+            }
+        }
+        let resolve_opt = |repl: &[Option<V>], v: V| -> V {
+            if repl.is_empty() { v } else { resolve(repl, v) }
+        };
+        let mut repl: Vec<Option<V>> = Vec::new();
+        let mut phi_marks = vec![0u32; self.insts.len()];
+        let mut phi_gen = 0u32;
+        let mut any_changed = false;
+        let mut any_phi_replaced = false;
+
+        loop {
+            let mut round = false;
+
+            // 1. Fold `CondBr(_, t, t)` -> `Br(t)` when every phi in `t`
+            // agrees on a single incoming value for `b`.
+            for b in 0..n {
+                if !reached[b] {
+                    continue;
+                }
+                let Some(Term::CondBr(_, t, f)) = self.blocks[b].term else {
+                    continue;
+                };
+                if t != f {
+                    continue;
+                }
+                let mut can_fold = true;
+                for &p in &self.blocks[t].phis {
+                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                        can_fold = false;
+                        break;
+                    };
+                    let mut vals = incoming
+                        .iter()
+                        .filter(|&&(_, from)| from == b)
+                        .map(|&(v, _)| resolve_opt(&repl, v));
+                    if let Some(first) = vals.next()
+                        && !vals.all(|v| v == first)
+                    {
+                        can_fold = false;
+                        break;
+                    }
+                }
+                if !can_fold {
+                    continue;
+                }
+                for &p in &self.blocks[t].phis {
+                    if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                        let mut kept_one = false;
+                        incoming.retain(|&(_, from)| {
+                            if from == b {
+                                if kept_one {
+                                    return false;
+                                }
+                                kept_one = true;
+                            }
+                            true
+                        });
+                    }
+                }
+                self.blocks[b].term = Some(Term::Br(t));
+                pred_count[t] -= 1;
+                round = true;
+                any_changed = true;
+            }
+
+            // 2. Coalesce single-predecessor unconditional fallthrough `a -> b`.
+            for a in 0..n {
+                if !reached[a] {
+                    continue;
+                }
+                while let Some(Term::Br(b)) = self.blocks[a].term {
+                    if b == 0 || b == a || pred_count[b] != 1 {
+                        break;
+                    }
+                    let mut phi_vals: Vec<(u32, V)> = Vec::new();
+                    let mut ok = true;
+                    if !self.blocks[b].phis.is_empty() {
+                        phi_gen += 1;
+                        for &pid in &self.blocks[b].phis {
+                            phi_marks[pid as usize] = phi_gen;
+                        }
+                    }
+                    for &p in &self.blocks[b].phis {
+                        let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                            ok = false;
+                            break;
+                        };
+                        let mut from_a = incoming
+                            .iter()
+                            .filter(|&&(_, from)| from == a)
+                            .map(|&(v, _)| resolve_opt(&repl, v));
+                        let Some(first) = from_a.next() else {
+                            ok = false;
+                            break;
+                        };
+                        if !from_a.all(|v| v == first) {
+                            ok = false;
+                            break;
+                        }
+                        if let V::Inst(id) = first {
+                            if phi_marks[id as usize] == phi_gen {
+                                ok = false;
+                                break;
+                            }
+                            #[cfg(debug_assertions)]
+                            debug_assert!(
+                                !self.blocks[b].body.contains(&id),
+                                "coalesced block {b} phi references instruction {id} in its own body"
+                            );
+                        }
+                        phi_vals.push((p, first));
+                    }
+                    if !ok {
+                        break;
+                    }
+                    if !phi_vals.is_empty() && repl.is_empty() {
+                        repl.resize(self.insts.len(), None);
+                    }
+                    for (p, v) in phi_vals {
+                        repl[p as usize] = Some(v);
+                        any_phi_replaced = true;
+                    }
+                    let b_body = std::mem::take(&mut self.blocks[b].body);
+                    let b_term = self.blocks[b].term.take();
+                    self.blocks[b].phis.clear();
+                    self.blocks[a].body.extend(b_body);
+                    self.blocks[a].term = b_term;
+                    reached[b] = false;
+                    pred_count[b] = 0;
+
+                    let succs = successors(b_term);
+                    for (idx, &s) in succs.iter().enumerate() {
+                        if succs[..idx].contains(&s) {
+                            continue;
+                        }
+                        for &q in &self.blocks[s].phis {
+                            if let Op::Phi(incoming) = &mut self.insts[q as usize].op {
+                                for (_, from) in incoming.iter_mut() {
+                                    if *from == b {
+                                        *from = a;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    round = true;
+                    any_changed = true;
+                }
+            }
+
+            // 3. Thread jumps through empty phi-free trampolines (`e: Br(t)` with
+            //    phi-free `t != 0`): `CondBr` threading preserves critical-edge
+            //    splitters (dedicated exits and preheaders), while `Br` threading
+            //    may point multiple predecessors at a phi-free target (repaired by
+            //    `single_latches()` before `write()`):
+            //    - Fold dead diamonds (`CondBr(_, a, b)` where both arms reach the
+            //      same phi-free target `t`) -> `Br(t)`.
+            //    - Thread `Br(dst)` -> `Br(t)`.
+            //    - Thread a `CondBr` arm only when it holds the unique entry chain
+            //      to a single-predecessor `t`.
+            let mut thread_next = vec![None; n];
+            for e in 1..n {
+                if reached[e]
+                    && self.blocks[e].phis.is_empty()
+                    && self.blocks[e].body.is_empty()
+                    && let Some(Term::Br(t)) = self.blocks[e].term
+                    && t != 0
+                    && t != e
+                    && self.blocks[t].phis.is_empty()
+                {
+                    thread_next[e] = Some(t);
+                }
+            }
+            let mut state = vec![0u8; n];
+            state[0] = 2;
+            let mut dest: Vec<usize> = (0..n).collect();
+            let mut stack: Vec<usize> = Vec::new();
+            for start in 1..n {
+                if state[start] != 0 || thread_next[start].is_none() {
+                    state[start] = 2;
+                    continue;
+                }
+                stack.clear();
+                let mut cur = start;
+                let final_dest = loop {
+                    if state[cur] == 2 {
+                        break dest[cur];
+                    }
+                    if state[cur] == 1 {
+                        let cyc_start =
+                            stack.iter().position(|&b| b == cur).expect("cycle node on stack");
+                        let rep = stack[cyc_start..]
+                            .iter()
+                            .copied()
+                            .min_by_key(|&b| (pred_count[b] <= 1, b))
+                            .expect("non-empty cycle");
+                        if let Some(old_next) = thread_next[rep].take() {
+                            self.blocks[rep].term = Some(Term::Br(rep));
+                            pred_count[old_next] -= 1;
+                            pred_count[rep] += 1;
+                            round = true;
+                            any_changed = true;
+                        }
+                        break rep;
+                    }
+                    if let Some(nxt) = thread_next[cur] {
+                        state[cur] = 1;
+                        stack.push(cur);
+                        cur = nxt;
+                    } else {
+                        state[cur] = 2;
+                        dest[cur] = cur;
+                        break cur;
+                    }
+                };
+                for b in stack.drain(..) {
+                    state[b] = 2;
+                    dest[b] = final_dest;
+                }
+            }
+
+            let can_single_thread = |arm: usize, target: usize, pred_count: &[usize]| -> bool {
+                if arm == target || !reached[target] || pred_count[target] != 1 {
+                    return false;
+                }
+                let mut cur = arm;
+                let mut steps = 0usize;
+                while cur != target {
+                    if pred_count[cur] != 1 || steps >= n {
+                        return false;
+                    }
+                    let Some(nxt) = thread_next[cur] else {
+                        return false;
+                    };
+                    cur = nxt;
+                    steps += 1;
+                }
+                true
+            };
+
+            // Phase 3A: rewrite non-trampoline predecessors first so trampolines keep
+            // stable terminators until Phase 3B reaps dead ones.
+            for p in 0..n {
+                if !reached[p] || thread_next[p].is_some() {
+                    continue;
+                }
+                match self.blocks[p].term {
+                    Some(Term::Br(dst)) => {
+                        let ta = dest[dst];
+                        if ta != dst {
+                            self.blocks[p].term = Some(Term::Br(ta));
+                            pred_count[dst] -= 1;
+                            pred_count[ta] += 1;
+                            round = true;
+                            any_changed = true;
+                        }
+                    }
+                    Some(Term::CondBr(c, a, b)) => {
+                        let (ta, tb) = (dest[a], dest[b]);
+                        if ta == tb && self.blocks[ta].phis.is_empty() {
+                            self.blocks[p].term = Some(Term::Br(ta));
+                            pred_count[a] -= 1;
+                            pred_count[b] -= 1;
+                            pred_count[ta] += 1;
+                            round = true;
+                            any_changed = true;
+                        } else if ta != tb {
+                            let mut na = a;
+                            let mut nb = b;
+                            let mut term_changed = false;
+                            if a != ta && can_single_thread(a, ta, &pred_count) {
+                                na = ta;
+                                pred_count[a] -= 1;
+                                pred_count[ta] += 1;
+                                term_changed = true;
+                            }
+                            if b != tb && can_single_thread(b, tb, &pred_count) {
+                                nb = tb;
+                                pred_count[b] -= 1;
+                                pred_count[tb] += 1;
+                                term_changed = true;
+                            }
+                            if term_changed {
+                                self.blocks[p].term = Some(Term::CondBr(c, na, nb));
+                                round = true;
+                                any_changed = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let reap_dead_trampolines = |blocks: &mut [super::Block],
+                                         reached: &mut [bool],
+                                         pred_count: &mut [usize],
+                                         thread_next: &[Option<usize>],
+                                         round: &mut bool,
+                                         any_changed: &mut bool| {
+                let mut dead_q = Vec::new();
+                for e in 1..n {
+                    if reached[e] && pred_count[e] == 0 && thread_next[e].is_some() {
+                        dead_q.push(e);
+                    }
+                }
+                let mut qi = 0;
+                while qi < dead_q.len() {
+                    let e = dead_q[qi];
+                    qi += 1;
+                    if !reached[e] {
+                        continue;
+                    }
+                    if let Some(Term::Br(nxt)) = blocks[e].term {
+                        reached[e] = false;
+                        blocks[e].term = None;
+                        pred_count[nxt] -= 1;
+                        if reached[nxt] && pred_count[nxt] == 0 && thread_next[nxt].is_some() {
+                            dead_q.push(nxt);
+                        }
+                        *round = true;
+                        *any_changed = true;
+                    }
+                }
+            };
+
+            // Phase 3B: reap dead trampolines using live terminators.
+            reap_dead_trampolines(
+                &mut self.blocks,
+                &mut reached,
+                &mut pred_count,
+                &thread_next,
+                &mut round,
+                &mut any_changed,
+            );
+
+            // Phase 3C: shorten any surviving trampoline chains (critical-edge splitters).
+            for e in 1..n {
+                if !reached[e] || thread_next[e].is_none() {
+                    continue;
+                }
+                if let Some(Term::Br(dst)) = self.blocks[e].term {
+                    let ta = dest[dst];
+                    if ta != dst {
+                        self.blocks[e].term = Some(Term::Br(ta));
+                        pred_count[dst] -= 1;
+                        pred_count[ta] += 1;
+                        round = true;
+                        any_changed = true;
+                    }
+                }
+            }
+
+            // Phase 3D: reap interior trampolines orphaned by Phase 3C.
+            reap_dead_trampolines(
+                &mut self.blocks,
+                &mut reached,
+                &mut pred_count,
+                &thread_next,
+                &mut round,
+                &mut any_changed,
+            );
+
+            if !round {
+                break;
+            }
+        }
+
+        if any_phi_replaced {
+            for b in 0..n {
+                if !reached[b] {
+                    continue;
+                }
+                if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
+                    self.blocks[b].term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                }
+            }
+            let (blocks, insts) = (&self.blocks, &mut self.insts);
+            for (b, blk) in blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &i in blk.phis.iter().chain(&blk.body) {
+                    map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                }
+            }
+        }
+
+        any_changed
+    }
+
     /// Whether instruction `i` must stay whatever reads it.
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
@@ -2121,14 +2783,16 @@ mod tests {
         m.set_phi(q, vec![(p, meet), (y, other)]);
         m.call(join, writes, vec![q, q]);
         m.optimise(ALL);
-        assert!(matches!(m.blocks[then].term, Some(Term::Br(t)) if t == deep));
-        assert_eq!(stores(&m, meet), [[x, x]]);
-        assert!(m.blocks[meet].phis.is_empty());
+        // CFG (in ALL) also joins the single-predecessor blocks deep and
+        // meet into `then`: its store is there, and the join's phi names it.
+        assert!(matches!(m.blocks[then].term, Some(Term::Br(t)) if t == join));
+        assert_eq!(stores(&m, then), [[x, x]]);
+        assert!(m.blocks[meet].phis.is_empty() && m.blocks[meet].body.is_empty());
         assert_eq!(body(&m, never), 0, "emptied: nothing reaches it");
         let Op::Phi(incoming) = &m.insts[m.blocks[join].phis[0] as usize].op else {
             panic!()
         };
-        assert_eq!(incoming, &vec![(x, meet), (y, other)]);
+        assert_eq!(incoming, &vec![(x, then), (y, other)]);
         let _ = b;
         m.write();
     }
@@ -2908,5 +3572,202 @@ mod tests {
             tracked.lookup_or_insert(&m, 42, inserted[42].1, false, 0),
             None
         );
+    }
+
+    /// A void barrier function and a shared global, for [`BARRIERS`] tests.
+    fn barrier_kit() -> (Kit, V, V) {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let void = k.m.void();
+        let bty = k.m.func_ty(void, vec![i32t, i32t]);
+        k.m.ptr(bty);
+        let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+        let shared = k.m.global("tgsm", i32t, 3);
+        (k, barrier, shared)
+    }
+
+    /// One barrier call with opcode 80 and the given mode.
+    fn barrier_call(k: &mut Kit, barrier: V, mode: u32) {
+        let (op, m) = (k.m.i32(80), k.m.i32(mode));
+        k.m.call(k.b, barrier, vec![op, m]);
+    }
+
+    #[test]
+    fn barriers_covered_by_the_previous_one_leave() {
+        let (mut k, barrier, _) = barrier_kit();
+        let zero = k.m.i32(0);
+        barrier_call(&mut k, barrier, 9);
+        let (one, two) = (k.m.i32(1), k.m.i32(2));
+        let x = k.m.bin(k.b, Bin::Add, one, two);
+        barrier_call(&mut k, barrier, 1);
+        barrier_call(&mut k, barrier, 8);
+        k.m.call(k.b, k.writes, vec![x, zero]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(BARRIERS);
+        assert_eq!(body(&k.m, k.b), 3, "the covering barrier, the add and the store");
+        k.m.write();
+    }
+
+    #[test]
+    fn a_load_between_barriers_keeps_the_second() {
+        let (mut k, barrier, shared) = barrier_kit();
+        let zero = k.m.i32(0);
+        barrier_call(&mut k, barrier, 9);
+        let v = k.m.load(k.b, shared);
+        barrier_call(&mut k, barrier, 1);
+        k.m.call(k.b, k.writes, vec![v, zero]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(BARRIERS);
+        assert_eq!(body(&k.m, k.b), 4, "both barriers stay across a load");
+        k.m.write();
+    }
+
+    #[test]
+    fn read_after_read_barrier_between_shared_reads_leaves() {
+        let (mut k, barrier, shared) = barrier_kit();
+        let zero = k.m.i32(0);
+        barrier_call(&mut k, barrier, 9);
+        let a = k.m.load(k.b, shared);
+        barrier_call(&mut k, barrier, 1);
+        let b = k.m.load(k.b, shared);
+        barrier_call(&mut k, barrier, 9);
+        let both = k.m.bin(k.b, Bin::Add, a, b);
+        k.m.call(k.b, k.writes, vec![both, zero]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(BARRIERS);
+        assert_eq!(
+            body(&k.m, k.b),
+            6,
+            "the middle barrier leaves: two covering barriers, two loads, the add and the store"
+        );
+        k.m.write();
+    }
+
+    #[test]
+    fn a_store_between_shared_reads_keeps_the_middle_barrier() {
+        let (mut k, barrier, shared) = barrier_kit();
+        let zero = k.m.i32(0);
+        barrier_call(&mut k, barrier, 9);
+        let a = k.m.load(k.b, shared);
+        barrier_call(&mut k, barrier, 1);
+        k.m.store(k.b, shared, a);
+        let b = k.m.load(k.b, shared);
+        barrier_call(&mut k, barrier, 9);
+        let both = k.m.bin(k.b, Bin::Add, a, b);
+        k.m.call(k.b, k.writes, vec![both, zero]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(BARRIERS);
+        assert_eq!(body(&k.m, k.b), 8, "a store resets the tracking");
+        k.m.write();
+    }
+
+    #[test]
+    fn read_after_read_barrier_before_a_return_leaves() {
+        let (mut k, barrier, shared) = barrier_kit();
+        let zero = k.m.i32(0);
+        barrier_call(&mut k, barrier, 9);
+        let a = k.m.load(k.b, shared);
+        barrier_call(&mut k, barrier, 1);
+        let b = k.m.load(k.b, shared);
+        let both = k.m.bin(k.b, Bin::Add, a, b);
+        k.m.call(k.b, k.writes, vec![both, zero]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(BARRIERS);
+        assert_eq!(
+            body(&k.m, k.b),
+            5,
+            "the middle group barrier leaves before the return: the anchor, two loads, the add and the store stay"
+        );
+        k.m.write();
+    }
+
+    #[test]
+    fn cfg_joins_a_block_only_one_jump_leads_into() {
+        let Kit {
+            mut m,
+            b,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let mid = m.new_block();
+        let out = m.new_block();
+        m.terminate(b, Term::Br(mid));
+        let joined = m.phi(mid, i32t);
+        m.set_phi(joined, vec![(zero, b)]);
+        let next = m.bin(mid, Bin::Add, joined, one);
+        m.terminate(mid, Term::Br(out));
+        m.call(out, writes, vec![next, zero]);
+        m.terminate(out, Term::Ret);
+        m.optimise(CFG);
+        assert_eq!(body(&m, b), 2, "the entry block holds the joined block's add and the exit's store");
+        assert!(
+            matches!(m.blocks[b].term, Some(Term::Ret)),
+            "the chain is joined into the entry block, which returns"
+        );
+        assert!(m.blocks[mid].phis.is_empty() && m.blocks[mid].body.is_empty());
+        m.write();
+    }
+
+    #[test]
+    fn cfg_threads_a_jump_over_an_empty_block() {
+        let Kit {
+            mut m,
+            b,
+            writes,
+            ..
+        } = kit();
+        let zero = m.i32(0);
+        let empty = m.new_block();
+        let out = m.new_block();
+        m.terminate(b, Term::Br(empty));
+        m.terminate(empty, Term::Br(out));
+        m.call(out, writes, vec![zero, zero]);
+        m.terminate(out, Term::Ret);
+        m.optimise(CFG);
+        assert!(
+            !matches!(m.blocks[b].term, Some(Term::Br(t)) if t == empty),
+            "the entry block no longer jumps to the empty block"
+        );
+        assert_eq!(body(&m, b), 1, "the exit's store landed in the entry block");
+        m.write();
+    }
+
+    #[test]
+    fn cfg_folds_a_branch_to_one_block_only_when_its_joins_agree() {
+        for agree in [true, false] {
+            let Kit {
+                mut m,
+                b,
+                reads,
+                writes,
+                ..
+            } = kit();
+            let i32t = m.int(32);
+            let (zero, one) = (m.i32(0), m.i32(1));
+            let target = m.new_block();
+            let x = m.call(b, reads, vec![zero, one]);
+            let y = if agree { x } else { m.call(b, reads, vec![one, zero]) };
+            let c = m.cmp(b, pred::IULT, zero, one);
+            m.terminate(b, Term::CondBr(c, target, target));
+            let joined = m.phi(target, i32t);
+            m.set_phi(joined, vec![(x, b), (y, b)]);
+            m.call(target, writes, vec![joined, zero]);
+            m.terminate(target, Term::Ret);
+            m.optimise(CFG);
+            if agree {
+                assert!(
+                    !matches!(m.blocks[b].term, Some(Term::CondBr(..))),
+                    "both sides one block and its join agrees: it folds (and joins)"
+                );
+            } else {
+                assert!(
+                    matches!(m.blocks[b].term, Some(Term::CondBr(_, t, f)) if t == target && f == target),
+                    "the join disagrees on the two sides: the branch stays"
+                );
+            }
+            m.write();
+        }
     }
 }
