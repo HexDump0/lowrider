@@ -1371,6 +1371,9 @@ pub(crate) struct HostList {
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
     notes: std::sync::Arc<Mutex<Vec<Note>>>,
+    /// The card's time by noted command (`VICTORY_GPU_METER`, [`meter`]).
+    #[cfg(feature = "diagnostics")]
+    meter: Mutex<Option<meter::ListMeter>>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3769,6 +3772,8 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod awake;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod meter;
 pub(crate) mod image_fence;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
@@ -4433,6 +4438,8 @@ impl Host {
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
+                #[cfg(feature = "diagnostics")]
+                meter: Mutex::new(None),
             })
         }
     }
@@ -5548,6 +5555,10 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        #[cfg(feature = "diagnostics")]
+        if meter::on() {
+            self.meter_close();
+        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -5594,6 +5605,10 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        #[cfg(feature = "diagnostics")]
+        if meter::on() {
+            self.meter_reset();
+        }
         self.arena_uses.store(false, Ordering::Release);
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
@@ -6252,12 +6267,25 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
+        if meter::on() {
+            let text = what();
+            self.meter_stamp(&text);
+            if !dred_on() {
+                crate::capture::op(std::ptr::from_ref(self) as usize, || text);
+                return;
+            }
+            return self.note_text(text, range);
+        }
         if !dred_on() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
+        self.note_text(what(), range);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn note_text(&self, what: String, range: Option<(u64, u64)>) {
         let started = crate::clock::Instant::now();
-        let what = what();
         crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
         let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
         const UNICODE: u32 = 0;

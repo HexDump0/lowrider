@@ -512,6 +512,8 @@ pub fn run(
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     #[cfg(windows)]
     hang_watch();
+    #[cfg(windows)]
+    quiet_title_watchdog(image.base());
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
@@ -564,6 +566,41 @@ fn hang_watch() {
                 victory_loader::dump_stacks();
             }
         }
+    });
+}
+
+/// The title's 30-second watchdog (build b99f876b): when its frame loop stops
+/// advancing for 30 s, a thread of its own ends the process with a write to
+/// address 0 at title+0x23cf683 (called from +0x2215c35). Bit 0 of the byte at
+/// title+0x71b6340 makes that thread leave instead. `VICTORY_TITLE_WATCHDOG=0`
+/// sets the bit every 500 ms (the title clears it during its start), and so
+/// does `VICTORY_RECORD`: a capture stands the frame loop still for longer
+/// than 30 s while it writes what the CPU changed. Port of larp-amd-linux
+/// af4813b; the kill site's bytes are checked first, so another build is left
+/// alone.
+#[cfg(windows)]
+fn quiet_title_watchdog(base: usize) {
+    const QUIT_FLAG: usize = 0x71b_6340;
+    const TRAP: usize = 0x23c_f683;
+    const TRAP_BYTES: [u8; 11] = [0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d];
+    let asked = std::env::var("VICTORY_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0")
+        || std::env::var_os("VICTORY_RECORD").is_some_and(|v| !v.is_empty());
+    if !asked {
+        return;
+    }
+    // SAFETY: the mapped title image covers its kill site.
+    let found = unsafe { std::slice::from_raw_parts((base + TRAP) as *const u8, TRAP_BYTES.len()) };
+    if found != TRAP_BYTES {
+        eprintln!("VIctory: VICTORY_TITLE_WATCHDOG=0: the watchdog's kill site is not this build's; left on");
+        return;
+    }
+    eprintln!("VIctory: the title's 30-second watchdog is off (VICTORY_TITLE_WATCHDOG=0 or VICTORY_RECORD)");
+    let flag = base + QUIT_FLAG;
+    let _ = std::thread::Builder::new().name("victory-watchdog-off".into()).spawn(move || loop {
+        // SAFETY: a byte of the title's data, mapped for the life of the
+        // process; the title only reads and clears it.
+        unsafe { &*(flag as *const std::sync::atomic::AtomicU8) }.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(500));
     });
 }
 

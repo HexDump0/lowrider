@@ -152,9 +152,10 @@ pub(crate) fn mark(handle: u64) -> bool {
     unsafe {
         let chunk = &*MARKS.chunks.load(Relaxed).add(slot / CHUNK);
         (*MARKS.slots.load(Relaxed).add(slot)).store(1, Release);
-        if chunk.load(Relaxed) == 0 {
-            chunk.store(1, Release);
-        }
+        // The collector can clear an older chunk flag before this slot store
+        // becomes visible: publish the chunk again after every slot
+        // (VIctory a0961e9; orphaned marks were stale views).
+        chunk.store(1, Release);
     }
     thread_local! {
         static OURS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
