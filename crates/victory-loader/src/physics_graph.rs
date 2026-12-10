@@ -1,0 +1,313 @@
+//! Diagnostic (`VICTORY_PHYSICS_GRAPH_DUMP=1`, off without it): the state of
+//! the physics' job-phase graph at each step of one `CPhysics::Update`, to
+//! learn what a second simulation in one frame has to re-arm.
+//!
+//! What is known (game_scarlett_master.exe 1.0.2.1, image offsets, 12-11):
+//! the phase manager `P = [+0x99a9f80]` is a graph of fence nodes (`[P+0x40]`
+//! pointers, `[P+0x3c]` of them) and groups (`[P+0x10]`, `[P+0xc]`).
+//! A node: `+0x70` word counter (a kick, +0x2b5780, `lock dec`s it and runs
+//! the node at 0), `+0x72` byte successor count and `+0x78..` the successor
+//! groups (cleared at completion, +0x144e53cac), `+0xe0` kind (3: completion
+//! re-arms `+0x70`, +0x14003f3f0), `+0xf0` state (2 scheduled), `+0xf7`
+//! predicate asked. A group: `+0x8` word preds left, `+0xb` worker,
+//! `+0xa0` first node, `+0xa8`/`+0xb0` its pred node indices. `[P+0xb0]`
+//! nodes left (0: the graph is done, +0x144e53a50). The reset (+0x2064dc0 ->
+//! +0x509b3e0) waits for `[P+0x48]`, rebuilds the successor lists and
+//! schedules the roots (`[P+0x88]`, `[P+0x90]`). Phase k: node index
+//! `[P+0x970+4k]`, counter `[P+0x9a0+0x10k]`.
+//!
+//! Hooks the three bracket calls of `CPhysics::Update` (+0x390e030 reset,
+//! +0x390e04d phase 0, +0x390e092 close); with the simulation's hook
+//! ([`crate::physics_substep`]) also around the simulation. Dumps two frames
+//! in a row [`AFTER_SECONDS`] after the world was first drawn: the whole table
+//! at the first point, then what changed at each later one.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+const PHASES: usize = 0x99a_9f80;
+const RESET: (usize, usize) = (0x390_e030, 0x206_4dc0);
+const START: (usize, usize) = (0x390_e04d, 0x206_4de0);
+const CLOSE: (usize, usize) = (0x390_e092, 0x206_4e30);
+/// Seconds after the world was first drawn (30 frames in a row) before the dump.
+const AFTER_SECONDS: u64 = 90;
+const MAX_NODES: usize = 4096;
+
+static BASE: AtomicUsize = AtomicUsize::new(0);
+/// 0 off, 1 waiting, 2..=3 dumping frame 1 and 2, 4 done.
+static STAGE: AtomicU32 = AtomicU32::new(0);
+static LAST: Mutex<Option<Snap>> = Mutex::new(None);
+
+#[derive(Clone, PartialEq, Eq)]
+struct Node {
+    kind: [u8; 3],
+    mask: u16,
+    count: u16,
+    succ: Vec<usize>,
+    state: u32,
+    f6: u8,
+    f7: u8,
+    job: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Group {
+    left: u16,
+    a: u8,
+    worker: u8,
+    first: u16,
+    preds: Vec<u16>,
+}
+
+#[derive(Clone)]
+struct Snap {
+    scalars: Vec<(&'static str, u64)>,
+    nodes: Vec<Node>,
+    groups: Vec<Group>,
+    roots: Vec<usize>,
+}
+
+unsafe fn rd<T: Copy>(at: usize) -> T {
+    // SAFETY: the caller's.
+    unsafe { (at as *const T).read_volatile() }
+}
+
+unsafe fn snap(p: usize) -> Snap {
+    // SAFETY: the title's phase manager, read racily (a diagnostic).
+    unsafe {
+        let n = (rd::<u32>(p + 0x3c) as usize).min(MAX_NODES);
+        let nodes_at: usize = rd(p + 0x40);
+        let g = (rd::<u32>(p + 0xc) as usize).min(MAX_NODES);
+        let groups_at: usize = rd(p + 0x10);
+        let ptrs: Vec<usize> = (0..n).map(|i| rd::<usize>(nodes_at + 8 * i)).collect();
+        let gptrs: Vec<usize> = (0..g).map(|i| rd::<usize>(groups_at + 8 * i)).collect();
+        let gindex = |ptr: usize| gptrs.iter().position(|&q| q == ptr).unwrap_or(usize::MAX);
+        let nindex = |ptr: usize| ptrs.iter().position(|&q| q == ptr).unwrap_or(usize::MAX);
+        let nodes = ptrs
+            .iter()
+            .map(|&q| {
+                if q == 0 {
+                    return Node { kind: [0xff; 3], mask: 0, count: 0, succ: vec![], state: 0, f6: 0, f7: 0, job: false };
+                }
+                let k = rd::<u8>(q + 0x72) as usize;
+                Node {
+                    kind: [rd(q + 0xe0), rd(q + 0xe1), rd(q + 0xe2)],
+                    mask: rd(q + 0xe4),
+                    count: rd(q + 0x70),
+                    succ: (0..k.min(32)).map(|i| gindex(rd::<usize>(q + 0x78 + 8 * i))).collect(),
+                    state: rd(q + 0xf0),
+                    f6: rd(q + 0xf6),
+                    f7: rd(q + 0xf7),
+                    job: rd::<usize>(q + 0xe8) != 0,
+                }
+            })
+            .collect();
+        let groups = gptrs
+            .iter()
+            .map(|&q| {
+                if q == 0 {
+                    return Group { left: 0, a: 0, worker: 0, first: 0, preds: vec![] };
+                }
+                let c = (rd::<u16>(q + 0xb0) as usize).min(64);
+                let at: usize = rd(q + 0xa8);
+                Group {
+                    left: rd(q + 0x8),
+                    a: rd(q + 0xa),
+                    worker: rd(q + 0xb),
+                    first: rd(q + 0xa0),
+                    preds: if at == 0 { vec![] } else { (0..c).map(|i| rd::<u16>(at + 2 * i)).collect() },
+                }
+            })
+            .collect();
+        let r = (rd::<u16>(p + 0x90) as usize).min(256);
+        let roots_at: usize = rd(p + 0x88);
+        let roots = if roots_at == 0 { vec![] } else { (0..r).map(|i| nindex(rd::<usize>(roots_at + 8 * i))).collect() };
+        let mut scalars = vec![
+            ("nodes", n as u64),
+            ("groups", g as u64),
+            ("running48", u64::from(rd::<u32>(p + 0x48))),
+            ("mask5e", u64::from(rd::<u16>(p + 0x5e))),
+            ("flag70", u64::from(rd::<u8>(p + 0x70))),
+            ("left_b0", u64::from(rd::<u32>(p + 0xb0))),
+            ("c1", u64::from(rd::<u8>(p + 0xc1))),
+            ("phase968", u64::from(rd::<u32>(p + 0x968))),
+            ("phase96c", u64::from(rd::<u32>(p + 0x96c))),
+            ("b5a0", u64::from(rd::<u8>(p + 0x5a0))),
+        ];
+        const NAMES: [&str; 12] = ["ph0", "ph1", "ph2", "ph3", "ph4", "ph5", "ph6", "ph7", "ph8", "ph9", "ph10", "ph11"];
+        const CNAMES: [&str; 12] = ["pc0", "pc1", "pc2", "pc3", "pc4", "pc5", "pc6", "pc7", "pc8", "pc9", "pc10", "pc11"];
+        for k in 0..12 {
+            scalars.push((NAMES[k], u64::from(rd::<u32>(p + 0x970 + 4 * k))));
+        }
+        for k in 0..12 {
+            scalars.push((CNAMES[k], u64::from(rd::<u32>(p + 0x9a0 + 0x10 * k))));
+        }
+        Snap { scalars, nodes, groups, roots }
+    }
+}
+
+fn node_line(i: usize, n: &Node) -> String {
+    format!(
+        "n{i} kind={:?} mask={:#x} count={} succ={:?} state={} f6={:#x} f7={} job={}",
+        n.kind, n.mask, n.count as i16, n.succ, n.state, n.f6, n.f7, n.job
+    )
+}
+
+fn group_line(i: usize, g: &Group) -> String {
+    format!("g{i} left={} a={} worker={} first={} preds={:?}", g.left as i16, g.a, g.worker, g.first, g.preds)
+}
+
+/// One point of the frame: the whole table the first time, then the changes.
+fn point(name: &str) {
+    let stage = STAGE.load(Ordering::Acquire);
+    if !(2..=3).contains(&stage) {
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: the title's pointer to its phase manager.
+    let p: usize = unsafe { rd(base + PHASES) };
+    if p == 0 {
+        return;
+    }
+    // SAFETY: as above.
+    let now = unsafe { snap(p) };
+    let mut out = String::new();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match last.as_ref() {
+        None => {
+            out += &format!("physics graph {name} (frame {}) P={p:#x} roots={:?}\n", stage - 1, now.roots);
+            for (k, v) in &now.scalars {
+                out += &format!("  {k}={v}\n");
+            }
+            for (i, n) in now.nodes.iter().enumerate() {
+                out += &format!("  {}\n", node_line(i, n));
+            }
+            for (i, g) in now.groups.iter().enumerate() {
+                out += &format!("  {}\n", group_line(i, g));
+            }
+        }
+        Some(before) => {
+            out += &format!("physics graph {name} (frame {}) changes:\n", stage - 1);
+            for ((k, v), (_, w)) in now.scalars.iter().zip(&before.scalars) {
+                if v != w {
+                    out += &format!("  {k}: {w} -> {v}\n");
+                }
+            }
+            if now.roots != before.roots {
+                out += &format!("  roots -> {:?}\n", now.roots);
+            }
+            for (i, (n, m)) in now.nodes.iter().zip(&before.nodes).enumerate() {
+                if n != m {
+                    out += &format!("  {}  (was count={} state={} succ={})\n", node_line(i, n), m.count as i16, m.state, m.succ.len());
+                }
+            }
+            for (i, (g, h)) in now.groups.iter().zip(&before.groups).enumerate() {
+                if g != h {
+                    out += &format!("  {}  (was left={})\n", group_line(i, g), h.left as i16);
+                }
+            }
+        }
+    }
+    *last = Some(now);
+    drop(last);
+    eprint!("{out}");
+    tracing::info!("{out}");
+}
+
+/// Before the simulation (from [`crate::physics_substep`]).
+pub fn before_simulate() {
+    point("before simulate");
+}
+
+/// After the simulation (from [`crate::physics_substep`]).
+pub fn after_simulate() {
+    point("after simulate");
+}
+
+type Bracket = extern "system" fn(usize);
+
+fn original(at: usize) -> Bracket {
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: the title's `fn(manager)` functions.
+    unsafe { std::mem::transmute(base + at) }
+}
+
+extern "system" fn reset(p: usize) {
+    // A new frame: the dump starts at the first reset once the world has been drawn.
+    static SEEN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let stage = STAGE.load(Ordering::Acquire);
+    if stage == 1 && victory_core::bench::world_frames() >= 30 {
+        SEEN.get_or_init(std::time::Instant::now);
+    }
+    if stage == 1 && SEEN.get().is_some_and(|t| t.elapsed().as_secs() >= AFTER_SECONDS) {
+        STAGE.store(2, Ordering::Release);
+    } else if (2..=3).contains(&stage) {
+        STAGE.store(stage + 1, Ordering::Release);
+    }
+    point("before reset");
+    original(RESET.1)(p);
+    point("after reset");
+}
+
+extern "system" fn start(p: usize) {
+    point("before phase 0");
+    original(START.1)(p);
+    point("after phase 0");
+}
+
+extern "system" fn close(p: usize) {
+    point("before close");
+    original(CLOSE.1)(p);
+    point("after close");
+}
+
+/// Hooks the three bracket calls when `VICTORY_PHYSICS_GRAPH_DUMP=1`.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and no thread runs its
+/// code yet.
+pub unsafe fn apply_asked(base: usize, size: usize) {
+    if !std::env::var("VICTORY_PHYSICS_GRAPH_DUMP").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    BASE.store(base, Ordering::Relaxed);
+    let sites: [((usize, usize), usize); 3] =
+        [(RESET, reset as *const () as usize), (START, start as *const () as usize), (CLOSE, close as *const () as usize)];
+    for ((site, target), _) in sites {
+        if site + 5 > size {
+            tracing::warn!("physics graph dump: outside the image");
+            return;
+        }
+        // SAFETY: inside the mapped image.
+        let b = unsafe { std::slice::from_raw_parts((base + site) as *const u8, 5) };
+        let rel = i32::from_le_bytes([b[1], b[2], b[3], b[4]]);
+        if b[0] != 0xe8 || (site as i64 + 5 + i64::from(rel)) as usize != target {
+            tracing::warn!(site = format_args!("{site:#x}"), "physics graph dump: not the known call (another build?)");
+            return;
+        }
+    }
+    for ((site, _), handler) in sites {
+        let at = base + site;
+        let Some(place) = crate::console_insn::near(at) else {
+            tracing::warn!("physics graph dump: no room for code");
+            return;
+        };
+        let mut stub = vec![0x48, 0xb8];
+        stub.extend((handler as u64).to_le_bytes());
+        stub.extend([0xff, 0xe0]);
+        let Ok(rel) = i32::try_from(place as i64 - (at as i64 + 5)) else {
+            return;
+        };
+        let [a, b, c, d] = rel.to_le_bytes();
+        // SAFETY: our own code memory, which nothing runs yet.
+        unsafe { std::ptr::copy_nonoverlapping(stub.as_ptr(), place as *mut u8, stub.len()) };
+        // SAFETY: the title's code, which nothing runs yet: the call's five bytes.
+        if !unsafe { crate::descriptor_sites::write_code(at, &[0xe8, a, b, c, d], 5) } {
+            tracing::warn!("physics graph dump: code not writable");
+            return;
+        }
+    }
+    STAGE.store(1, Ordering::Release);
+    tracing::info!("physics graph dump: bracket calls hooked (VICTORY_PHYSICS_GRAPH_DUMP)");
+    println!("physics graph dump: on");
+}

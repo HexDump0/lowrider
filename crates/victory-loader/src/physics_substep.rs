@@ -60,13 +60,13 @@ static REWIND: AtomicBool = AtomicBool::new(true);
 const COUNTER_START: usize = 0x9dd_71a8;
 const COUNTER_END: usize = 0x6d8_2780;
 
-/// `VICTORY_PHYSICS_SUBSTEP_BRACKET` (on by default): each extra step gets the physics job
+/// `VICTORY_PHYSICS_SUBSTEP_BRACKET=1` (off by default; superseded by [`REARM`]): each extra step gets the physics job
 /// phases' frame bracket the title puts around its one simulation (`CPhysics::Update`
 /// +0x390df70): the phase manager (`[+0x99a9f80]`) closed (+0x2064e30: waits for its last
 /// phase), reset (+0x2064dc0) and phase 0 started (+0x2064de0). A job group runs once per
 /// bracket: without it the second simulation kicked groups already run this frame and waited
 /// for them forever (12-10 stack dump: title-main in +0x674a90 waiting on `[P+0x9b0]`).
-static BRACKET: AtomicBool = AtomicBool::new(true);
+static BRACKET: AtomicBool = AtomicBool::new(false);
 const PHASES: usize = 0x99a_9f80;
 const PHASES_CLOSE: usize = 0x206_4e30;
 const PHASES_RESET: usize = 0x206_4dc0;
@@ -84,6 +84,121 @@ unsafe fn rebracket(base: usize) {
         f(PHASES_CLOSE)(manager);
         f(PHASES_RESET)(manager);
         f(PHASES_START)(manager);
+    }
+}
+
+
+/// `VICTORY_PHYSICS_SUBSTEP_REARM` (on by default): before each extra step the physics' job
+/// graph is armed again for one more step, as the title arms it for a frame, but only the
+/// nodes the last step used. Found 12-11 with `VICTORY_PHYSICS_GRAPH_DUMP`
+/// ([`crate::physics_graph`]): the phase manager's graph has 182 nodes at the spawn scene:
+/// 11 phase fences (kind `[P+0xe0]` 1: counter `+0x70` 1, state `+0xf0` 1; a kick counts the
+/// counter down and completes the fence at 0) and 171 jobs (kind 0: state 2, `+0xf7` 0, the
+/// "predicate asked" mark); a completed node has state 0 and `[P+0xb0]` (nodes left) one less.
+/// The title arms them all again only when the whole frame's graph is done (after the frame's
+/// late phase 10), so a second simulation's phase-1 kick took the fence's counter below 0 and
+/// waited forever. By the close of the physics (phase 9 waited) every node but phase 10's
+/// fence and one late job has completed. So here: close (wait for phase 9), wait until no
+/// job runs, arm every completed node again (fence: counter 1, state 1; job: state 2, mark
+/// 0), add them back to the nodes left and put the phase indices back as they were before
+/// the first step. Not phase 0's nodes: kicking phase 0 again waited forever (12-11: its
+/// jobs are kicked by the title's per-frame preparation, not by the fence); done once a
+/// frame, its wait finds it done.
+static REARM: AtomicBool = AtomicBool::new(true);
+/// Re-arms done, nodes armed again (for the log).
+static REARMS: AtomicU64 = AtomicU64::new(0);
+
+/// What the first step starts from: the phase manager, its phase indices `[P+0x968]` and
+/// `[P+0x96c]`, and which nodes were done before the simulation (phase 0's: the title's
+/// per-frame preparation kicks its jobs before phase 0, and phase 0's counter drops only
+/// when they are done; they stay done, so the extra steps find phase 0 complete).
+struct Start {
+    p: usize,
+    i968: u32,
+    i96c: u32,
+    done: Vec<bool>,
+}
+
+unsafe fn start_of(base: usize) -> Option<Start> {
+    // SAFETY: the title's pointer and its manager's fields.
+    unsafe {
+        let p = ((base + PHASES) as *const usize).read_volatile();
+        if p == 0 {
+            return None;
+        }
+        let n = (((p + 0x3c) as *const u32).read_volatile() as usize).min(4096);
+        let nodes = ((p + 0x40) as *const usize).read_volatile();
+        let done = (0..n)
+            .map(|i| {
+                let q = ((nodes + 8 * i) as *const usize).read_volatile();
+                q != 0 && ((q + 0xf0) as *const u32).read_volatile() == 0
+            })
+            .collect();
+        Some(Start {
+            p,
+            i968: ((p + 0x968) as *const u32).read_volatile(),
+            i96c: ((p + 0x96c) as *const u32).read_volatile(),
+            done,
+        })
+    }
+}
+
+unsafe fn rearm(base: usize, start: &Start) {
+    let (p, i968, i96c) = (start.p, start.i968, start.i96c);
+    use std::sync::atomic::AtomicU16;
+    // SAFETY: the title's phase manager and its nodes, written on its update thread once the
+    // last step's jobs are done (waited for below), as the title's own re-arm writes them.
+    unsafe {
+        let f = |at: usize| -> extern "system" fn(usize) { std::mem::transmute(base + at) };
+        f(PHASES_CLOSE)(p);
+        let n = (((p + 0x3c) as *const u32).read_volatile() as usize).min(4096);
+        let nodes = ((p + 0x40) as *const usize).read_volatile();
+        let node = |i: usize| ((nodes + 8 * i) as *const usize).read_volatile();
+        let state = |q: usize| (*((q + 0xf0) as *const AtomicU32)).load(Ordering::Acquire);
+        let left = &*((p + 0xb0) as *const AtomicU32);
+        // Quiet: no job running and the nodes left the same over 1 ms (at most 250 ms).
+        let since = std::time::Instant::now();
+        let mut last = u32::MAX;
+        loop {
+            let running = (0..n).any(|i| node(i) != 0 && state(node(i)) == 4);
+            let now = left.load(Ordering::Acquire);
+            if !running && now == last {
+                break;
+            }
+            if since.elapsed() > std::time::Duration::from_millis(250) {
+                tracing::warn!(left = now, running, "physics substeps: the last step's jobs still run after 250 ms; arming anyway");
+                break;
+            }
+            last = now;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut armed = 0u32;
+        for i in 0..n {
+            let q = node(i);
+            if q == 0 || state(q) != 0 || start.done.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            match ((q + 0xe0) as *const u8).read_volatile() {
+                1 => {
+                    (*((q + 0x70) as *const AtomicU16)).store(1, Ordering::Release);
+                    (*((q + 0xf0) as *const AtomicU32)).store(1, Ordering::Release);
+                }
+                0 => {
+                    ((q + 0xf7) as *mut u8).write_volatile(0);
+                    (*((q + 0xf0) as *const AtomicU32)).store(2, Ordering::Release);
+                }
+                _ => continue,
+            }
+            armed += 1;
+        }
+        left.fetch_add(armed, Ordering::AcqRel);
+        // The phase indices as before the first step (phase 0 started and done).
+        ((p + 0x968) as *mut u32).write_volatile(i968);
+        ((p + 0x96c) as *mut u32).write_volatile(i96c);
+        let done = REARMS.fetch_add(1, Ordering::Relaxed) + 1;
+        if done.is_power_of_two() {
+            tracing::info!(rearms = done, armed, left = left.load(Ordering::Relaxed), was968 = i968, "physics substeps: the job graph armed again for an extra step");
+        }
     }
 }
 
@@ -167,6 +282,32 @@ fn steps(step: f32, longest: f32) -> u32 {
     ((step / longest).ceil() as u32).clamp(1, MOST)
 }
 
+/// Whether the world is drawn: [`SETTLED`] frames in a row drew it, and since then no
+/// 3 s in a row drew a handful (a loading screen). The title draws a handful in single
+/// frames every few seconds in the world too, which ended the row each time (12-11).
+fn in_world() -> bool {
+    static ON: AtomicBool = AtomicBool::new(false);
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    /// Milliseconds since `EPOCH` (plus 1) when a row of frames without the world began; 0 none.
+    static OFF_SINCE: AtomicU64 = AtomicU64::new(0);
+    let now = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let row = victory_core::bench::world_frames();
+    if row >= SETTLED {
+        ON.store(true, Ordering::Relaxed);
+        OFF_SINCE.store(0, Ordering::Relaxed);
+    } else if row == 0 {
+        let since = OFF_SINCE.load(Ordering::Relaxed);
+        if since == 0 {
+            OFF_SINCE.store(now, Ordering::Relaxed);
+        } else if now - since > 3000 {
+            ON.store(false, Ordering::Relaxed);
+        }
+    } else {
+        OFF_SINCE.store(0, Ordering::Relaxed);
+    }
+    ON.load(Ordering::Relaxed)
+}
+
 /// Where the title's call of its simulation now goes: the step in `xmm0`.
 extern "system" fn simulate(step: f32) {
     let base = BASE.load(Ordering::Relaxed);
@@ -174,7 +315,7 @@ extern "system" fn simulate(step: f32) {
     // xmm0, the world it loads itself).
     let run: extern "system" fn(f32) = unsafe { std::mem::transmute(base + SIMULATE) };
     let longest = f32::from_bits(LONGEST.load(Ordering::Relaxed));
-    let in_world = victory_core::bench::world_frames() >= SETTLED;
+    let in_world = in_world();
     let n = if in_world { steps(step, longest) } else { 1 };
     if CUTTING.swap(in_world, Ordering::Relaxed) != in_world {
         tracing::info!(
@@ -185,7 +326,9 @@ extern "system" fn simulate(step: f32) {
     }
     let frames = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 {
+        crate::physics_graph::before_simulate();
         run(step);
+        crate::physics_graph::after_simulate();
         return;
     }
     CUT.fetch_add(1, Ordering::Relaxed);
@@ -196,6 +339,8 @@ extern "system" fn simulate(step: f32) {
     // SAFETY: the title's own floats in its image, written by its update
     // thread, which this is (the call came from `CPhysics::Update`).
     let (had_step, had_rate) = unsafe { (at(FRAME_STEP).read(), at(FRAME_RATE).read()) };
+    // SAFETY: the title's phase manager.
+    let start = unsafe { start_of(base) };
     for i in 0..n {
         // SAFETY: as above.
         unsafe {
@@ -205,7 +350,11 @@ extern "system" fn simulate(step: f32) {
             if i > 0 {
                 IN_EXTRA.store(true, Ordering::Release);
                 watch_extra_step();
-                if BRACKET.load(Ordering::Relaxed) {
+                if REARM.load(Ordering::Relaxed) {
+                    if let Some(start) = &start {
+                        rearm(base, start);
+                    }
+                } else if BRACKET.load(Ordering::Relaxed) {
                     rebracket(base);
                 }
             }
@@ -217,7 +366,9 @@ extern "system" fn simulate(step: f32) {
                 at(FRAME_RATE).write_volatile(1.0 / part);
             }
         }
+        crate::physics_graph::before_simulate();
         run(part);
+        crate::physics_graph::after_simulate();
         IN_EXTRA.store(false, Ordering::Release);
     }
     // SAFETY: as above.
@@ -264,9 +415,13 @@ fn call(at: usize, to: usize) -> Option<[u8; 5]> {
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 pub unsafe fn apply_asked(base: usize, size: usize) {
-    let Some(ms) = asked_ms() else {
+    let dump = std::env::var("VICTORY_PHYSICS_GRAPH_DUMP").is_ok_and(|v| v.trim() == "1");
+    let ms = asked_ms();
+    if ms.is_none() && !dump {
         return;
-    };
+    }
+    // With only the graph dump asked: the simulation hooked, never cut.
+    let ms = ms.unwrap_or(0);
     let placed = (|| {
         let bytes = |at: usize, len: usize| -> Result<&[u8], &'static str> {
             if at + len > size {
@@ -290,11 +445,12 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             return Err("the step copy is elsewhere (another build?)");
         }
         BASE.store(base, Ordering::Relaxed);
-        LONGEST.store((ms as f32 / 1000.0).to_bits(), Ordering::Relaxed);
+        LONGEST.store(if ms == 0 { 0 } else { (ms as f32 / 1000.0).to_bits() }, Ordering::Relaxed);
         COPY.store(flag("VICTORY_PHYSICS_SUBSTEP_COPY", true), Ordering::Relaxed);
         GLOBAL.store(flag("VICTORY_PHYSICS_SUBSTEP_GLOBAL", false), Ordering::Relaxed);
         REWIND.store(flag("VICTORY_PHYSICS_SUBSTEP_REWIND", true), Ordering::Relaxed);
-        BRACKET.store(flag("VICTORY_PHYSICS_SUBSTEP_BRACKET", true), Ordering::Relaxed);
+        BRACKET.store(flag("VICTORY_PHYSICS_SUBSTEP_BRACKET", false), Ordering::Relaxed);
+        REARM.store(flag("VICTORY_PHYSICS_SUBSTEP_REARM", true), Ordering::Relaxed);
         let at = base + call_at;
         let place = crate::console_insn::near(at).ok_or("no room for code near the title's")?;
         let stub = onward(simulate as *const () as usize);
