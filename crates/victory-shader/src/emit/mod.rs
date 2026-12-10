@@ -1548,6 +1548,7 @@ mod tests {
             parse_shader_opt(Some("1024")),
             super::bitcode::opt::BARRIERS
         );
+        assert_eq!(parse_shader_opt(Some("256")), super::bitcode::opt::CFG);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
