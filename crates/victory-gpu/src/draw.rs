@@ -4964,9 +4964,13 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
+        #[cfg(feature = "diagnostics")]
+        Self::meter_pre(list, "pre-dispatch", 1);
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
         drop(_sample);
+        #[cfg(feature = "diagnostics")]
+        Self::meter_dispatch(list, p, "dispatch");
         #[cfg(feature = "diagnostics")]
         if let Some((seq, written)) = probed {
             crate::probe::snap(list, seq, "post", &written);
@@ -6832,6 +6836,25 @@ impl State {
     /// if its shaders can store to buffers). The title's occlusion queries
     /// open on the list note it (`crate::query::drawn`); the compute half
     /// of an emulated mesh execution is no draw of the title's.
+    /// `VICTORY_GPU_METER`: a stamp behind one of the title's own dispatches
+    /// (they do not go through [`Self::drew`]).
+    /// `VICTORY_GPU_METER`: a stamp right in front of a dispatch, so what the
+    /// layer recorded ahead of it (binding, clamps, barriers) is timed apart.
+    #[cfg(feature = "diagnostics")]
+    fn meter_pre(list: &HostList, kind: &'static str, id: usize) {
+        if crate::host::meter::on() {
+            list.meter_mark(kind, id, || format!("(layer work before {kind})"));
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn meter_dispatch(list: &HostList, p: &HostPipeline, kind: &'static str) {
+        if crate::host::meter::on() {
+            let id = std::ptr::from_ref(p) as usize;
+            list.meter_mark(kind, id, || p.name.clone());
+        }
+    }
+
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| !p.compute) {
             crate::query::drawn(list, true, || match p {
@@ -7236,6 +7259,10 @@ impl State {
             kind == INDEXED,
             Some((kind, stride, max, arguments, count)),
         );
+        #[cfg(feature = "diagnostics")]
+        if kind == DISPATCH {
+            Self::meter_pre(list, "pre-indirect-dispatch", 2);
+        }
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
@@ -7263,6 +7290,8 @@ impl State {
             probe_dispatch(list, &p.name, (&bounded, at), (stride, max), counter.is_some());
         }
         if kind == DISPATCH {
+            #[cfg(feature = "diagnostics")]
+            Self::meter_dispatch(list, p, "indirect-dispatch");
             self.buffers_written();
             #[cfg(feature = "diagnostics")]
             self.follow(list, true, "after");
