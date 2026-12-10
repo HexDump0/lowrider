@@ -15,10 +15,11 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLoc
 
 use windows_sys::Win32::Foundation::{ERROR_COMMITMENT_LIMIT, HANDLE};
 use windows_sys::Win32::System::Memory::{
-    MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER,
-    MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS,
-    PAGE_READWRITE, ResetWriteWatch, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
+    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements,
+    PAGE_NOACCESS, PAGE_READWRITE, ResetWriteWatch, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -1306,6 +1307,135 @@ pub(crate) extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL
     moved.into()
 }
 
+/// Ranges the title decommitted but [`arena_keep_decommit`] left committed
+/// (`VICTORY_ARENA_KEEP`), merged, by start and end, with their total bytes.
+#[derive(Default)]
+struct KeptRanges {
+    ranges: BTreeMap<usize, usize>,
+    bytes: u64,
+}
+
+impl KeptRanges {
+    /// The bytes of `[at, at + len)` already kept.
+    fn kept_in(&self, at: usize, len: usize) -> u64 {
+        let end = at.saturating_add(len);
+        let mut kept = 0u64;
+        for (&from, &to) in self.ranges.range(..end) {
+            if to > at {
+                kept += (to.min(end) - from.max(at)) as u64;
+            }
+        }
+        kept
+    }
+
+    /// Keeps `[at, at + len)` committed, merged with what overlaps or touches
+    /// it, if the bytes it adds fit under `budget`. False, unchanged, if not.
+    fn keep(&mut self, at: usize, len: usize, budget: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        if self.bytes + len as u64 - self.kept_in(at, len) > budget {
+            return false;
+        }
+        let end = at.saturating_add(len);
+        let (mut from, mut to) = (at, end);
+        let touching: Vec<(usize, usize)> = self
+            .ranges
+            .range(..=end)
+            .filter(|(_, e)| **e >= at)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (start, e) in touching {
+            self.ranges.remove(&start);
+            self.bytes -= (e - start) as u64;
+            from = from.min(start);
+            to = to.max(e);
+        }
+        self.bytes += (to - from) as u64;
+        self.ranges.insert(from, to);
+        true
+    }
+
+    /// Forgets the kept part of `[at, at + len)`: the range was committed or
+    /// freed again, so it is the system's to give back as it sees fit.
+    fn forget(&mut self, at: usize, len: usize) {
+        let end = at.saturating_add(len);
+        let overlapping: Vec<(usize, usize)> = self
+            .ranges
+            .range(..end)
+            .filter(|(_, e)| **e > at)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (from, to) in overlapping {
+            self.ranges.remove(&from);
+            self.bytes -= (to - from) as u64;
+            if from < at {
+                self.ranges.insert(from, at);
+                self.bytes += (at - from) as u64;
+            }
+            if to > end {
+                self.ranges.insert(end, to);
+                self.bytes += (to - end) as u64;
+            }
+        }
+    }
+}
+
+/// Up to this many MB of the title's decommitted pages stay committed
+/// (`VICTORY_ARENA_KEEP=<MB>`, off by default; bandaid `LARP_ARENA_KEEP`,
+/// dsvk/bandaid, GPL-3.0-or-later, where the same saving is made in that
+/// fork's own pager arena). A decommit the title asks for and a fresh commit
+/// of the same pages later are each a system call pair; pages kept need
+/// neither. What changes with it on: an access to memory the title gave back
+/// reads the last owner's bytes instead of faulting, as on the console, and
+/// `VirtualQuery` shows such pages committed. The next commit or release of
+/// a kept range is the system's again ([`KeptRanges::forget`]).
+fn arena_keep_budget() -> u64 {
+    static BUDGET: LazyLock<u64> = LazyLock::new(|| {
+        let mb: u64 = std::env::var("VICTORY_ARENA_KEEP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+            .min(1 << 20);
+        if mb > 0 {
+            tracing::info!(
+                mb,
+                "up to {mb} MB of decommitted title pages stay committed, without a decommit and a fresh commit (VICTORY_ARENA_KEEP)"
+            );
+        }
+        mb << 20
+    });
+    *BUDGET
+}
+
+static KEPT_COMMITTED: Mutex<KeptRanges> = Mutex::new(KeptRanges { ranges: BTreeMap::new(), bytes: 0 });
+
+/// Whether the decommit of `[at, at + len)` is kept instead of given to the
+/// system (`VICTORY_ARENA_KEEP`): recorded, and the caller does not call
+/// `VirtualFree` for it. False where the switch is off, the size is nothing,
+/// or keeping it would go over the budget.
+fn arena_keep_decommit(at: usize, len: usize) -> bool {
+    let budget = arena_keep_budget();
+    if budget == 0 || len == 0 {
+        return false;
+    }
+    KEPT_COMMITTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keep(at, len, budget)
+}
+
+/// Forgets the kept part of `[at, at + len)` ([`arena_keep_decommit`]).
+fn arena_keep_forget(at: usize, len: usize) {
+    if arena_keep_budget() == 0 {
+        return;
+    }
+    KEPT_COMMITTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .forget(at, len);
+}
+
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
@@ -1315,13 +1445,29 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         if kind & MEM_RELEASE != 0 {
             unback(address as usize);
             victory_gpu::um::span_gone(address as usize);
-            COMBINED
+            let combined = COMBINED
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&(address as usize));
+            // A release of the whole allocation (size 0) forgets its kept
+            // part too (`VICTORY_ARENA_KEEP` tracks by the combined size).
+            let kept_len = if size == 0 { combined.unwrap_or(0) } else { size };
+            if kept_len > 0 {
+                arena_keep_forget(address as usize, kept_len);
+            }
         }
         victory_gpu::um::lazy::eager(address as usize, size, false);
         victory_gpu::title_memory_freed(address as usize, size);
+    }
+    // `VICTORY_ARENA_KEEP`: a decommit inside the budget stays committed
+    // (recorded above, [`arena_keep_decommit`]); the title is told it is
+    // done, as the system would tell it. A release forgets its kept part
+    // first, so nothing kept outlives the allocation it lies in.
+    if kind & MEM_DECOMMIT != 0
+        && kind & MEM_RELEASE == 0
+        && arena_keep_decommit(address as usize, size)
+    {
+        return 1;
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
@@ -1374,12 +1520,16 @@ extern "system" fn title_virtual_alloc(
     if backed {
         let at = allocate_unified(size);
         if !at.is_null() {
+            // Fresh unified memory is nobody's kept range (a new allocation
+            // there cannot lie in one), so nothing to forget.
             return at;
         }
     }
     let at = unsafe { VirtualAlloc(address, size, kind, protect) };
     if !at.is_null() && !address.is_null() && kind & MEM_COMMIT != 0 {
         victory_gpu::um::lazy::eager(at as usize, size, true);
+        // Committed again: no longer kept (`VICTORY_ARENA_KEEP`).
+        arena_keep_forget(at as usize, size);
     }
     at
 }
@@ -1537,5 +1687,35 @@ mod tests {
             assert!(report.contains("Windows paging file size"));
         }
         assert!(!fallback.contains("System commit:"));
+    }
+
+    #[test]
+    fn kept_ranges_merge_account_and_forget() {
+        // `VICTORY_ARENA_KEEP`: up to the budget stays committed, merged;
+        // committing or freeing a kept range forgets exactly its part.
+        let mut kept = KeptRanges::default();
+        assert!(kept.keep(0x1000, 0x1000, 0x4000));
+        assert_eq!(kept.bytes, 0x1000);
+        // Touching ranges merge and count once.
+        assert!(kept.keep(0x2000, 0x1000, 0x4000));
+        assert_eq!(kept.ranges.len(), 1);
+        assert_eq!(kept.bytes, 0x2000);
+        // Already kept bytes are free: re-keeping the same range fits.
+        assert!(kept.keep(0x1000, 0x1000, 0x2000));
+        assert_eq!(kept.bytes, 0x2000);
+        // Over the budget: refused, unchanged.
+        assert!(!kept.keep(0x9000, 0x1000, 0x2000));
+        assert_eq!(kept.bytes, 0x2000);
+        assert_eq!(kept.kept_in(0x9000, 0x1000), 0);
+        assert_eq!(kept.kept_in(0x1800, 0x1000), 0x1000);
+        assert_eq!(kept.kept_in(0x2800, 0x1000), 0x800);
+        // Forgetting the middle splits the range and frees its bytes.
+        kept.forget(0x1800, 0x800);
+        assert_eq!(kept.bytes, 0x1800);
+        assert_eq!(kept.ranges.len(), 2);
+        assert_eq!(kept.kept_in(0x1000, 0x2000), 0x1800);
+        // Nothing fits a zero budget or an empty range.
+        assert!(!kept.keep(0x1000, 0x1000, 0));
+        assert!(!kept.keep(0x1000, 0, 0x4000));
     }
 }
