@@ -70,6 +70,8 @@ The audio coprocessor's convolutions (reverbs) are not computed. A convolution w
 | `VICTORY_REUSE_GUEST_PAGES` | `0` | 0, 1 | Opt in to reusing immutable guest page-directory lookups across provably in-page offsets. Fault reporting and payload accesses keep their original ordering. |
 | `VICTORY_POOL_MOVE` | unset | 0, 1 | Drains occupied texture blocks under VRAM pressure |
 | `VICTORY_HEAP_SPAN_INDEX` | `0` | 0, 1 | Maintain buffer-copy bounds as descriptor slots change. Compare against the default full fold on the same streaming route |
+| `VICTORY_CORES` | unset | smt | Keep the threads a frame waits for on the first hardware thread of each fast core, where a core has two threads (bandaid `LARP_CORES=smt`). From the host's own topology; no effect where no core is shared |
+| `VICTORY_XLATE_PLACE` | unset | slow-first | List-translating threads prefer the slowest class of cores (bandaid `LARP_XLATE_PLACE=slow-first`). No effect where there is one class |
 | `VICTORY_CARD_PULL` | unset | 0, 1 | How title memory on the card is read (details below) |
 | `VICTORY_CARD_PULL_BATCH` | `1` | 0, 1 | Groups GPU readback of title memory up to 16 MiB when one mirror covers the whole group. `0` uses the original 4 MiB copy size |
 | `VICTORY_PAGES_SEEN` | unset | 0, 1 | Also moves pages that were shown but never read hot to the GPU. Off by default because they filled VRAM at 8 MB/s (empirical) |

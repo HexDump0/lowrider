@@ -341,6 +341,12 @@ fn start() {
                 }
             }
             crate::queue::no_drain_here();
+            // `VICTORY_XLATE_PLACE=slow-first` (bandaid): translating is
+            // work a submission waits for only at its end, so it prefers
+            // the slowest cores; a preference, not a bound.
+            if crate::cores::xlate_place_slow() {
+                crate::cores::keep_on_slow_cores("victory-list");
+            }
             loop {
                 let recording = {
                     let mut ready = held(&READY);
