@@ -41,6 +41,9 @@ groupshared uint fits[64];
 #if PREFIX
 groupshared uint group_start;
 #endif
+#if GROUP_CAS
+groupshared uint group_all_fit;
+#endif
 groupshared uint largest_asked;
 groupshared uint all_asked;
 uint load(uint source, uint at) {
@@ -63,6 +66,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+#if GROUP_CAS
+        group_all_fit = 0;
+#endif
     }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
@@ -114,7 +120,65 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
-#if PREFIX
+#if GROUP_CAS
+        // Pre-sum the group once (saturated): one CAS charges the whole
+        // group when it fits, and the lane-order walk runs only when the
+        // budget cuts the group (its `fits` are then the walk's, exactly
+        // as the clamp of one execution decides them). Refusals are told
+        // once, here, not per thread. (sousa-larp f38615a; our `PREFIX`
+        // path already pre-summed, but told refusals per thread and
+        // still walked fits per thread from the prefix sums.)
+        uint total = 0;
+        uint biggest = 0;
+        for (uint j = 0; j < n; j++) {
+            uint c = costs[j];
+            biggest = max(biggest, c);
+            total = min(BUDGET + 1u, total + c);
+        }
+        uint before = 0;
+        bool whole = total == 0;
+        if (total > 0) {
+            budget.InterlockedOr(0, 0, before);
+            bool charged = false;
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                // `REST` as built is 1: a group the budget cuts takes
+                // the rest, as the walk's charging does.
+                uint next = total <= BUDGET - before ? before + total : BUDGET;
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) {
+                    charged = true;
+                    break;
+                }
+                before = prev;
+            }
+            whole = charged && total <= BUDGET - before;
+        }
+        group_all_fit = whole ? 1u : 0u;
+        if (!whole) {
+            uint at = before;
+            uint refused = 0;
+            for (uint k = 0; k < n; k++) {
+                uint c = costs[k];
+                uint fit = 1;
+                if (c > 0) {
+                    fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                    refused += 1 - fit;
+                }
+                fits[k] = fit;
+            }
+            if (refused > 0) {
+                uint told;
+                budget.InterlockedAdd(12, refused, told);
+            }
+        }
+        if (biggest >= (1u << 22)) {
+            uint told;
+            budget.InterlockedMax(16, biggest, told);
+        }
+#elif PREFIX
         uint total = 0;
         uint biggest = 0;
         for (uint j = 0; j < n; j++) {
@@ -191,19 +255,33 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
-#if PREFIX
-    if (cost > 0 && fits[gi] > BUDGET - group_start) {
-        uint told;
-        budget.InterlockedAdd(12, 1, told);
-#else
-    if (fits[gi] == 0) {
-#endif
+#if GROUP_CAS
+    if (cost > 0 && group_all_fit == 0u && fits[gi] == 0) {
         record[0] = 0;
         record[1] = 0;
         if (kind > 1) {
             record[2] = 0;
         }
     }
+#elif PREFIX
+    if (cost > 0 && fits[gi] > BUDGET - group_start) {
+        uint told;
+        budget.InterlockedAdd(12, 1, told);
+        record[0] = 0;
+        record[1] = 0;
+        if (kind > 1) {
+            record[2] = 0;
+        }
+    }
+#else
+    if (fits[gi] == 0) {
+        record[0] = 0;
+        record[1] = 0;
+        if (kind > 1) {
+            record[2] = 0;
+        }
+    }
+#endif
     for (uint s = 0; s < words; s++) {
         dst_args.Store(job.z + s * 4, record[s]);
     }
@@ -431,5 +509,85 @@ pub(crate) fn line(frames: f64) {
         tracing::info!(
             "sized indirect batches per frame: {batches:.1} passes, {groups:.1} of {reserve:.1} GPU groups, {meshes:.1} mesh draws"
         );
+    }
+}
+
+#[cfg(test)]
+mod group_cas_tests {
+    use super::SOURCE;
+
+    // Mirrors of the shader's two ways of charging one group (`SOURCE`:
+    // the lane-order walk, and `GROUP_CAS`'s pre-sum with the walk only
+    // when the group does not fit whole), at one group alone, for the
+    // equivalence the switch rests on: which records fit, and what the
+    // budget is charged, are the same. `REST` as built is 1.
+    fn lane(costs: &[u32], before: u32, budget: u32) -> (Vec<bool>, u32) {
+        if before >= budget {
+            return (costs.iter().map(|&c| c == 0).collect(), before);
+        }
+        let mut at = before;
+        let fits = costs
+            .iter()
+            .map(|&c| {
+                if c == 0 {
+                    true
+                } else {
+                    let fit = budget - at >= c;
+                    at = if fit { at + c } else { budget };
+                    fit
+                }
+            })
+            .collect();
+        (fits, at)
+    }
+
+    fn group(costs: &[u32], before: u32, budget: u32) -> (Vec<bool>, u32) {
+        let total = costs
+            .iter()
+            .fold(0u32, |t, &c| t.saturating_add(c).min(budget + 1));
+        if total == 0 || (before < budget && total <= budget - before) {
+            let charged = if before >= budget { before } else { before + total };
+            return (vec![true; costs.len()], charged);
+        }
+        // The CAS truncates the charge to the budget (or none was made,
+        // at or past it); the walk decides the fits from `before`.
+        let charged = if before >= budget { before } else { budget };
+        (lane(costs, before, budget).0, charged)
+    }
+
+    #[test]
+    fn group_cas_fits_what_the_lane_walk_fits() {
+        let sets: &[&[u32]] = &[
+            &[],
+            &[0],
+            &[0, 0, 0],
+            &[1],
+            &[50, 50],
+            &[50, 51],
+            &[30, 40, 30],
+            &[0, 100, 0],
+            &[100, 0, 1],
+            &[34, 33, 33, 1],
+            &[7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
+        ];
+        for costs in sets {
+            for before in [0, 1, 50, 99, 100, 101] {
+                assert_eq!(
+                    group(costs, before, 100),
+                    lane(costs, before, 100),
+                    "costs {costs:?} before {before}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn group_cas_source_keeps_the_walk_behind_the_fast_path() {
+        // The switch's shader: a pre-sum, one CAS for a fitting group,
+        // refusals told once by group thread 0 (no per-thread global
+        // atomic in that branch), and the lane walk kept for the rest.
+        assert!(SOURCE.contains("group_all_fit"));
+        assert!(SOURCE.contains("#if GROUP_CAS"));
+        assert!(SOURCE.contains("budget.InterlockedAdd(12, refused, told)"));
     }
 }
