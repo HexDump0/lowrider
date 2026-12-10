@@ -28,6 +28,11 @@
 //!   cannot tell which).
 //! - [`DOM_LOADS`] extends this to raw SRV loads across dominated blocks when
 //!   every path from the first load is free of writes and barriers.
+//! - [`BARRIERS`]: a barrier whose fence bits an earlier barrier in the same
+//!   block already covered, with nothing between them that reads or writes
+//!   memory or another lane, is left out; so is a read-after-read barrier
+//!   between two shared-memory reads that a covering group+TGSM barrier
+//!   already fences on both sides (or that only a return follows).
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -65,12 +70,18 @@ pub(crate) const WIDE: u32 = 64;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
 /// every path preserves its memory. Opt in until replay timings are available.
 pub(crate) const DOM_LOADS: u32 = 128;
+/// Redundant `dx.op.barrier` elimination within a block: a barrier covered
+/// by the barrier before it, and a read-after-read barrier between shared
+/// reads fenced on both sides. From victory-low-end aaa9fe2
+/// (GPL-3.0-or-later), adapted to this module; opt in.
+pub(crate) const BARRIERS: u32 = 1024;
 /// The passes over the module.
-pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
+pub(crate) const MODULE: u32 =
+    DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | BARRIERS;
 /// Every pass.
 pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
-/// The established passes. WIDE and DOM_LOADS can be compared separately.
-pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
+/// The established passes. WIDE, DOM_LOADS and BARRIERS can be compared separately.
+pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS | BARRIERS);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -461,6 +472,9 @@ impl Module {
                     break;
                 }
             }
+        }
+        if passes & BARRIERS != 0 {
+            self.barriers();
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -1478,6 +1492,232 @@ impl Module {
             }
         }
         true
+    }
+
+    /// Whether `ptr` addresses shared memory (space 3), through the
+    /// element pointers (`Op::Gep`) and bitcasts the lowering puts between
+    /// a shared global and a load of it.
+    fn is_shared_ptr(&self, mut ptr: V) -> bool {
+        loop {
+            match ptr {
+                V::Global(g) => return self.globals[g as usize].space == 3,
+                V::Inst(j) => match &self.insts[j as usize].op {
+                    Op::Gep(_, base, _) => ptr = *base,
+                    Op::Cast(Cast::Bitcast, x) => ptr = *x,
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+    }
+
+    /// The mode of instruction `i` if it is a void `dx.op.barrier` call with
+    /// a constant mode.
+    fn barrier_mode(&self, i: u32) -> Option<u64> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize].name != "dx.op.barrier"
+            || args.len() != 2
+            || !self.is_void(self.insts[i as usize].ty)
+            || self.int_k(args[0]).map(|(_, op)| op) != Some(80)
+        {
+            return None;
+        }
+        self.int_k(args[1]).map(|(_, mode)| mode)
+    }
+
+    /// [`BARRIERS`]: within a block, leaves out a barrier whose mode the
+    /// previous barrier's mode already covers when nothing between them
+    /// reads or writes memory or another lane, and a read-after-read
+    /// barrier between shared reads when a covering group+TGSM barrier
+    /// (`mode & 9 == 9`) fences it on the left and a covering one (or the
+    /// return, for a group mode without UAV bits) fences it on the right.
+    /// Any store, atomic, other load, or call with an effect resets the
+    /// tracking, so what is dropped was fenced by a barrier that stays.
+    /// From victory-low-end aaa9fe2 (GPL-3.0-or-later).
+    fn barriers(&mut self) -> bool {
+        #[derive(Clone, Copy)]
+        enum Rar {
+            None,
+            AfterAnchor {
+                anchor: u64,
+                saw: bool,
+            },
+            AfterMid {
+                anchor: u64,
+                mid: u64,
+                mid_pos: usize,
+                saw: bool,
+            },
+            /// After the mid barrier and a shared read, only stores that
+            /// write a result out have run (`on_non_lds_sink_store` in the
+            /// source): the mid barrier leaves if the block returns.
+            TailBeforeRet {
+                mid_pos: usize,
+            },
+        }
+        let effects = self.effects();
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept: Vec<u32> = Vec::with_capacity(body.len());
+            let mut adj: Option<u64> = None;
+            let mut rar = Rar::None;
+            let mut dropped = false;
+            for &i in &body {
+                if let Some(mode) = self.barrier_mode(i) {
+                    if let Some(prev) = adj
+                        && (prev & mode) == mode
+                    {
+                        changed = true;
+                        dropped = true;
+                        continue;
+                    }
+                    let next_pos = kept.len();
+                    rar = match rar {
+                        Rar::AfterAnchor {
+                            anchor,
+                            saw: true,
+                        } if (mode & 9) != 0 && (anchor & mode) == mode => Rar::AfterMid {
+                            anchor,
+                            mid: mode,
+                            mid_pos: next_pos,
+                            saw: false,
+                        },
+                        Rar::AfterMid {
+                            anchor,
+                            mid,
+                            mid_pos,
+                            saw: true,
+                        } => {
+                            if (mode & 9) == 9 && (mode & mid) == mid {
+                                kept[mid_pos] = u32::MAX;
+                                changed = true;
+                                dropped = true;
+                                if (anchor & mode) == mode {
+                                    Rar::AfterMid {
+                                        anchor,
+                                        mid: mode,
+                                        mid_pos: next_pos,
+                                        saw: false,
+                                    }
+                                } else {
+                                    Rar::AfterAnchor {
+                                        anchor: mode,
+                                        saw: false,
+                                    }
+                                }
+                            } else if (mid & 9) == 9 && (mode & 9) != 0 && (mid & mode) == mode {
+                                Rar::AfterMid {
+                                    anchor: mid,
+                                    mid: mode,
+                                    mid_pos: next_pos,
+                                    saw: false,
+                                }
+                            } else if (mode & 9) == 9 {
+                                Rar::AfterAnchor {
+                                    anchor: mode,
+                                    saw: false,
+                                }
+                            } else {
+                                Rar::None
+                            }
+                        }
+                        _ if (mode & 9) == 9 => Rar::AfterAnchor {
+                            anchor: mode,
+                            saw: false,
+                        },
+                        _ => Rar::None,
+                    };
+                    adj = Some(mode);
+                    kept.push(i);
+                    continue;
+                }
+                kept.push(i);
+                match &self.insts[i as usize].op {
+                    Op::Load(ptr) => {
+                        adj = None;
+                        if self.is_shared_ptr(*ptr) {
+                            match &mut rar {
+                                Rar::AfterAnchor { saw, .. } | Rar::AfterMid { saw, .. } => {
+                                    *saw = true;
+                                }
+                                Rar::None | Rar::TailBeforeRet { .. } => {}
+                            }
+                        } else {
+                            rar = Rar::None;
+                        }
+                    }
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                        adj = None;
+                        rar = Rar::None;
+                    }
+                    Op::Call(f, _) => {
+                        // A pure call (ReadNone) reads no memory and waits
+                        // for no lane. A non-atomic output or UAV store
+                        // after the shared reads keeps the return case
+                        // alive. Anything else ends both trackings.
+                        let name = self.funcs[*f as usize]
+                            .name
+                            .strip_prefix("dx.op.")
+                            .unwrap_or(&self.funcs[*f as usize].name);
+                        let sink_store = effects[*f as usize] == Effect::Writes
+                            && !name.starts_with("atomic")
+                            && !name.contains("kill")
+                            && !name.contains("discard")
+                            && !name.contains("barrier");
+                        if sink_store {
+                            adj = None;
+                            rar = match rar {
+                                Rar::AfterMid {
+                                    mid,
+                                    mid_pos,
+                                    saw: true,
+                                    ..
+                                } if (mid & 1) != 0 && mid & !(1 | 8) == 0 => {
+                                    Rar::TailBeforeRet { mid_pos }
+                                }
+                                Rar::TailBeforeRet { mid_pos } => {
+                                    Rar::TailBeforeRet { mid_pos }
+                                }
+                                _ => Rar::None,
+                            };
+                        } else if effects[*f as usize] != Effect::Pure
+                            || self.funcs[*f as usize].attr != Some(Attr::ReadNone)
+                        {
+                            adj = None;
+                            rar = Rar::None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                let mid_pos = match rar {
+                    Rar::AfterMid {
+                        mid,
+                        mid_pos,
+                        saw: true,
+                        ..
+                    } if (mid & 1) != 0 && mid & !(1 | 8) == 0 => Some(mid_pos),
+                    Rar::TailBeforeRet { mid_pos } => Some(mid_pos),
+                    _ => None,
+                };
+                if let Some(mid_pos) = mid_pos
+                    && kept[mid_pos] != u32::MAX
+                {
+                    kept[mid_pos] = u32::MAX;
+                    dropped = true;
+                    changed = true;
+                }
+            }
+            if dropped {
+                kept.retain(|&id| id != u32::MAX);
+            }
+            self.blocks[b].body = kept;
+        }
+        changed
     }
 
     /// Whether instruction `i` must stay whatever reads it.
@@ -2908,5 +3148,112 @@ mod tests {
             tracked.lookup_or_insert(&m, 42, inserted[42].1, false, 0),
             None
         );
+    }
+
+    /// A void barrier function and a shared global, for [`BARRIERS`] tests.
+    fn barrier_kit() -> (Kit, V, V) {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let void = k.m.void();
+        let bty = k.m.func_ty(void, vec![i32t, i32t]);
+        k.m.ptr(bty);
+        let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+        let shared = k.m.global("tgsm", i32t, 3);
+        (k, barrier, shared)
+    }
+
+    /// One barrier call with opcode 80 and the given mode.
+    fn barrier_call(k: &mut Kit, barrier: V, mode: u32) {
+        let (op, m) = (k.m.i32(80), k.m.i32(mode));
+        k.m.call(k.b, barrier, vec![op, m]);
+    }
+
+    #[test]
+    fn barriers_covered_by_the_previous_one_leave() {
+        let (mut k, barrier, _) = barrier_kit();
+        let zero = k.m.i32(0);
+        barrier_call(&mut k, barrier, 9);
+        let (one, two) = (k.m.i32(1), k.m.i32(2));
+        let x = k.m.bin(k.b, Bin::Add, one, two);
+        barrier_call(&mut k, barrier, 1);
+        barrier_call(&mut k, barrier, 8);
+        k.m.call(k.b, k.writes, vec![x, zero]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(BARRIERS);
+        assert_eq!(body(&k.m, k.b), 3, "the covering barrier, the add and the store");
+        k.m.write();
+    }
+
+    #[test]
+    fn a_load_between_barriers_keeps_the_second() {
+        let (mut k, barrier, shared) = barrier_kit();
+        let zero = k.m.i32(0);
+        barrier_call(&mut k, barrier, 9);
+        let v = k.m.load(k.b, shared);
+        barrier_call(&mut k, barrier, 1);
+        k.m.call(k.b, k.writes, vec![v, zero]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(BARRIERS);
+        assert_eq!(body(&k.m, k.b), 4, "both barriers stay across a load");
+        k.m.write();
+    }
+
+    #[test]
+    fn read_after_read_barrier_between_shared_reads_leaves() {
+        let (mut k, barrier, shared) = barrier_kit();
+        let zero = k.m.i32(0);
+        barrier_call(&mut k, barrier, 9);
+        let a = k.m.load(k.b, shared);
+        barrier_call(&mut k, barrier, 1);
+        let b = k.m.load(k.b, shared);
+        barrier_call(&mut k, barrier, 9);
+        let both = k.m.bin(k.b, Bin::Add, a, b);
+        k.m.call(k.b, k.writes, vec![both, zero]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(BARRIERS);
+        assert_eq!(
+            body(&k.m, k.b),
+            6,
+            "the middle barrier leaves: two covering barriers, two loads, the add and the store"
+        );
+        k.m.write();
+    }
+
+    #[test]
+    fn a_store_between_shared_reads_keeps_the_middle_barrier() {
+        let (mut k, barrier, shared) = barrier_kit();
+        let zero = k.m.i32(0);
+        barrier_call(&mut k, barrier, 9);
+        let a = k.m.load(k.b, shared);
+        barrier_call(&mut k, barrier, 1);
+        k.m.store(k.b, shared, a);
+        let b = k.m.load(k.b, shared);
+        barrier_call(&mut k, barrier, 9);
+        let both = k.m.bin(k.b, Bin::Add, a, b);
+        k.m.call(k.b, k.writes, vec![both, zero]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(BARRIERS);
+        assert_eq!(body(&k.m, k.b), 8, "a store resets the tracking");
+        k.m.write();
+    }
+
+    #[test]
+    fn read_after_read_barrier_before_a_return_leaves() {
+        let (mut k, barrier, shared) = barrier_kit();
+        let zero = k.m.i32(0);
+        barrier_call(&mut k, barrier, 9);
+        let a = k.m.load(k.b, shared);
+        barrier_call(&mut k, barrier, 1);
+        let b = k.m.load(k.b, shared);
+        let both = k.m.bin(k.b, Bin::Add, a, b);
+        k.m.call(k.b, k.writes, vec![both, zero]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(BARRIERS);
+        assert_eq!(
+            body(&k.m, k.b),
+            5,
+            "the middle group barrier leaves before the return: the anchor, two loads, the add and the store stay"
+        );
+        k.m.write();
     }
 }

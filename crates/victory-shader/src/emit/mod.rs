@@ -344,6 +344,9 @@ thread_local! {
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
 ///   (not on unless asked: `127` is every pass with it).
+///   128 one read for one place over the blocks above it, while every path
+///   from the first read preserves its memory. 1024 redundant barriers
+///   within a block. Neither is on unless asked.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -1540,6 +1543,10 @@ mod tests {
         assert_eq!(
             parse_shader_opt(Some("191")),
             usual | super::bitcode::opt::DOM_LOADS
+        );
+        assert_eq!(
+            parse_shader_opt(Some("1024")),
+            super::bitcode::opt::BARRIERS
         );
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);

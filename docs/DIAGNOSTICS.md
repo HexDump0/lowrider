@@ -13,7 +13,7 @@ PROFILE=diag ./build.sh
 | `VICTORY_PAGE_SAMPLE=1`, `VICTORY_LOOP_PROBE=<shader hash prefix>` | Samples pages visited by a selected BVH traversal shader (diagnostics build) |
 | `VICTORY_RT_STAMPS=1` | GPU dispatch timings for comparing runs (diagnostics build) |
 | `VICTORY_RECORD`, `VICTORY_RECORD_FRAMES` | Diagnostics capture |
-| `VICTORY_SHADER_OPT=63` or `191` | `63`: default shader optimization passes. `191`: adds the experimental pass |
+| `VICTORY_SHADER_OPT=63` or `191` | `63`: default shader optimization passes. `191`: adds the experimental pass. Further opt-in bits: 128 cross-block read reuse, 256 CFG simplification, 512 float-bitcast phis/selects, 1024 redundant barrier elimination, 2048 guarded-select removal (all off unless the bit is set) |
 | `VICTORY_NATIVE_GRAPHICS=1` | Native pipeline variants |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG=7` | Frame-generation overlay bits, summed: 1 tear lines, 2 reset indicators, 4 debug view, 16 pacing lines (proxy only) |
 
