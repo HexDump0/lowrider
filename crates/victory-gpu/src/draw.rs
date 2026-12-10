@@ -6821,6 +6821,19 @@ impl State {
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         #[cfg(feature = "diagnostics")]
         self.follow(list, false, "after");
+        #[cfg(feature = "diagnostics")]
+        if crate::host::meter::on() {
+            let kind = match p {
+                None => "other",
+                Some(p) if p.compute && p.name.ends_with("(emulated mesh compute)") => "mesh-compute",
+                Some(p) if p.mesh_emu.is_some() => "mesh-draw",
+                Some(p) if p.mesh => "mesh",
+                Some(p) if p.compute => "dispatch",
+                Some(_) => "draw",
+            };
+            let id = p.map_or(0, |p| std::ptr::from_ref(p) as usize);
+            list.meter_mark(kind, id, || p.map_or_else(|| "-".into(), |p| p.name.clone()));
+        }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             match &mut self.batch {
                 Some(batch) => batch.wrote |= crate::waits::DRAWS,

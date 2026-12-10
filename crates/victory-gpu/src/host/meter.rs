@@ -1,10 +1,10 @@
 //! Diagnostics: where the card's time goes, live (`VICTORY_GPU_METER=1`,
-//! diagnostics builds). Every command a host list notes (`note_op`: draws,
-//! indexed draws, dispatches, mesh dispatches, indirect executions, copies,
-//! resolves) gets a GPU timestamp in front of it, and the list one at its end.
-//! A command's time runs to the next stamp, so it takes in what the layer
-//! records behind it (the emulated mesh halves, clamps, barriers, the next
-//! command's binding). When the list is reset (all its submissions have run)
+//! diagnostics builds). Every draw and dispatch the draw state records
+//! (`draw.rs` `drew`: the title's, and both halves of an emulated mesh
+//! execution) gets a GPU timestamp right behind it, by its kind and host
+//! pipeline. A command's time runs from the stamp before it, so it takes in
+//! what the layer records in front of it (its binding, clamps, barriers,
+//! copies). When the list is reset (all its submissions have run)
 //! the stamps are read and summed by kind and by pipeline; every
 //! `VICTORY_GPU_METER_S` seconds (10) one report line per kind and the top
 //! `VICTORY_GPU_METER_TOP` pipelines (25) are logged, in ms per presented
@@ -31,7 +31,7 @@ pub(crate) struct ListMeter {
     heap: ID3D12QueryHeap,
     back: ID3D12Resource,
     data: *const u64,
-    labels: Vec<(String, String)>,
+    labels: Vec<(&'static str, usize)>,
     /// Stamps resolved at the close (labels + 1), 0 when not closed yet.
     resolved: u32,
 }
@@ -69,37 +69,18 @@ impl ListMeter {
     }
 }
 
-/// The kind of a noted command and its pipeline, from the note's text
-/// (`draw.rs` `op_text`: the kind's words, then the pipeline's name).
-fn label(text: &str) -> (String, String) {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let first = words.first().copied().unwrap_or("?");
-    match first {
-        // "indirect kind K max M at A <pipeline>"
-        "indirect" => {
-            let kind = match words.get(2).copied() {
-                Some("0") => "indirect-draw",
-                Some("1") => "indirect-indexed",
-                Some("2") => "indirect-dispatch",
-                Some("10") => "indirect-mesh",
-                Some(_) => "indirect-other",
-                None => "indirect",
-            };
-            (kind.into(), words.get(7).copied().unwrap_or("-").into())
-        }
-        "dispatch" | "mesh" | "draw" | "indexed" => {
-            (first.into(), words.get(2).copied().unwrap_or("-").into())
-        }
-        "copy" | "resolve" | "alias" | "AMBIENT" => (first.to_lowercase(), "-".into()),
-        other => (other.chars().take(24).collect(), "-".into()),
-    }
+/// Host pipelines' names by their address, made once ([`HostList::meter_mark`]).
+static NAMES: OnceLock<Mutex<HashMap<usize, String>>> = OnceLock::new();
+
+fn names() -> &'static Mutex<HashMap<usize, String>> {
+    NAMES.get_or_init(Mutex::default)
 }
 
 /// Sums since the last report: by kind and by pipeline (ticks, commands).
 #[derive(Default)]
 struct Sums {
     kinds: HashMap<String, (u64, u64)>,
-    pipelines: HashMap<String, (u64, u64, String)>,
+    pipelines: HashMap<usize, (u64, u64, &'static str)>,
     lists: u64,
     lost: u64,
     /// Ticks from a list's first stamp to its end, summed.
@@ -115,8 +96,9 @@ fn sums() -> &'static Mutex<Sums> {
 }
 
 impl super::HostList {
-    /// A stamp in front of the command `text` notes.
-    pub(crate) fn meter_stamp(&self, text: &str) {
+    /// A stamp behind a command of `kind` that ran `pipeline` (its address
+    /// names it; `name` is asked the first time only).
+    pub(crate) fn meter_mark(&self, kind: &'static str, pipeline: usize, name: impl FnOnce() -> String) {
         let mut m = self.meter.lock().unwrap_or_else(|e| e.into_inner());
         if m.is_none() {
             *m = ListMeter::new();
@@ -132,20 +114,22 @@ impl super::HostList {
         }
         // SAFETY: an open list and our query heap.
         unsafe { self.list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
-        m.labels.push(label(text));
+        let mut n = names().lock().unwrap_or_else(|e| e.into_inner());
+        n.entry(pipeline).or_insert_with(name);
+        drop(n);
+        m.labels.push((kind, pipeline));
     }
 
-    /// At the close: the end stamp, and all of them into the read-back buffer.
+    /// At the close: the stamps into the read-back buffer.
     pub(crate) fn meter_close(&self) {
         let mut m = self.meter.lock().unwrap_or_else(|e| e.into_inner());
         let Some(m) = m.as_mut() else { return };
         if m.labels.is_empty() || m.resolved != 0 {
             return;
         }
-        let n = m.labels.len() as u32 + 1;
+        let n = m.labels.len() as u32;
         // SAFETY: an open list, our heap and buffer, inside both.
         unsafe {
-            self.list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, n - 1);
             self.list
                 .ResolveQueryData(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, n, &m.back, 0);
         }
@@ -153,6 +137,8 @@ impl super::HostList {
     }
 
     /// At the reset (every submission of the list has run): sum the stamps.
+    /// Stamp i ends command i; the first command of a list has no stamp in
+    /// front of it and is not counted.
     pub(crate) fn meter_reset(&self) {
         let mut guard = self.meter.lock().unwrap_or_else(|e| e.into_inner());
         let Some(m) = guard.as_mut() else { return };
@@ -169,17 +155,16 @@ impl super::HostList {
         if stamps[n - 1] > stamps[0] {
             s.spans += stamps[n - 1] - stamps[0];
         }
-        for (i, (kind, pipeline)) in labels.into_iter().enumerate() {
-            let (a, b) = (stamps[i], stamps[i + 1]);
+        for i in 1..n {
+            let (kind, pipeline) = labels[i];
+            let (a, b) = (stamps[i - 1], stamps[i]);
             let t = if b >= a && a != 0 { b - a } else { 0 };
-            let k = s.kinds.entry(kind.clone()).or_default();
+            let k = s.kinds.entry(kind.to_string()).or_default();
             k.0 += t;
             k.1 += 1;
-            if pipeline != "-" {
-                let p = s.pipelines.entry(pipeline).or_insert((0, 0, kind));
-                p.0 += t;
-                p.1 += 1;
-            }
+            let p = s.pipelines.entry(pipeline).or_insert((0, 0, kind));
+            p.0 += t;
+            p.1 += 1;
         }
         drop(s);
         report();
@@ -231,28 +216,13 @@ fn report() {
         .unwrap_or(25);
     let mut pipes: Vec<_> = s.pipelines.into_iter().collect();
     pipes.sort_by(|a, b| b.1.0.cmp(&a.1.0));
-    for (name, (t, n, kind)) in pipes.into_iter().take(top) {
+    let names = names().lock().unwrap_or_else(|e| e.into_inner());
+    for (id, (t, n, kind)) in pipes.into_iter().take(top) {
+        let name = names.get(&id).map_or("?", String::as_str);
         tracing::info!(
             "gpu meter top: {:.2} ms/frame {:.0} cmds/frame {kind} {name}",
             ms(t),
             n as f64 / frames
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::label;
-
-    #[test]
-    fn labels_from_note_texts() {
-        assert_eq!(label("draw 3x1 abc123_ps 0x1 1920x1080 f28"), ("draw".into(), "abc123_ps".into()));
-        assert_eq!(label("mesh 12 meshpipe"), ("mesh".into(), "meshpipe".into()));
-        assert_eq!(
-            label("indirect kind 10 max 64 at 0x1000 pipe9"),
-            ("indirect-mesh".into(), "pipe9".into())
-        );
-        assert_eq!(label("copy resource a to b"), ("copy".into(), "-".into()));
-        assert_eq!(label("dispatch 8x8x1"), ("dispatch".into(), "-".into()));
     }
 }

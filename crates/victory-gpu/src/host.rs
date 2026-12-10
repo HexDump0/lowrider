@@ -6267,15 +6267,6 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if meter::on() {
-            let text = what();
-            self.meter_stamp(&text);
-            if !dred_on() {
-                crate::capture::op(std::ptr::from_ref(self) as usize, || text);
-                return;
-            }
-            return self.note_text(text, range);
-        }
         if !dred_on() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
