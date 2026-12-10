@@ -1374,6 +1374,8 @@ pub(crate) struct HostList {
     /// The card's time by noted command (`VICTORY_GPU_METER`, [`meter`]).
     #[cfg(feature = "diagnostics")]
     meter: Mutex<Option<meter::ListMeter>>,
+    /// The title's occlusion queries on the list (`crate::query`).
+    queries: crate::query::OnList,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -4440,6 +4442,7 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 meter: Mutex::new(None),
+                queries: Default::default(),
             })
         }
     }
@@ -5536,6 +5539,7 @@ impl Host {
 impl HostList {
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        crate::query::close(self);
         // Planes noted late by a use no draw or dispatch followed: their
         // pass is `twins_to_depth`'s.
         self.plane_late
@@ -5619,6 +5623,7 @@ impl HostList {
         let started = crate::clock::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        crate::query::reset(self);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states
@@ -5907,10 +5912,14 @@ impl HostList {
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let Some(plane) = &twin.plane else { return };
-        self.settle(depth, DEPTH_WRITE);
-        self.settle(plane, PIXEL_SHADER_RESOURCE);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture);
-        self.settle(plane, UNORDERED_ACCESS);
+        // The layer's own pass: outside the title's occlusion queries, so
+        // no query counts its samples (`crate::query::outside`).
+        crate::query::outside(self, || {
+            self.settle(depth, DEPTH_WRITE);
+            self.settle(plane, PIXEL_SHADER_RESOURCE);
+            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            self.settle(plane, UNORDERED_ACCESS);
+        });
     }
 
     /// Records the copy of a depth texture into its colour twin (`colour`)
@@ -6331,6 +6340,12 @@ impl HostList {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
+            && !self.queries.has_work()
+    }
+
+    /// The title's occlusion queries on the list (`crate::query`).
+    pub(crate) fn queries(&self) -> &crate::query::OnList {
+        &self.queries
     }
 
     /// Notes an indirect execution, while device-removed data is kept

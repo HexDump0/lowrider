@@ -333,13 +333,44 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// The answer of a title query at this address (`crate::query`), as
+    /// the lists that counted it left it.
+    Answer(usize),
+    /// Into the layer's own memory, not the title's (`crate::query`'s
+    /// answers): this value.
+    Own(u64),
+    /// Into the layer's own memory: the qword there plus the one at this
+    /// address of a mapped host buffer the list keeps (a host query's
+    /// count).
+    Add(usize),
 }
 
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+        // The layer's own words: an aligned qword held while the list that
+        // writes it is.
+        let own = || {
+            // SAFETY: an aligned AtomicU64 of ours, held by the landing list.
+            unsafe { &*at.cast::<std::sync::atomic::AtomicU64>() }
+        };
+        match self {
+            Written::Own(v) => {
+                own().store(v, Ordering::Relaxed);
+                return;
+            }
+            Written::Add(from) => {
+                // SAFETY: a qword of a mapping the list keeps.
+                let n = unsafe { std::ptr::read_volatile(from as *const u64) };
+                own().fetch_add(n, Ordering::Relaxed);
+                return;
+            }
+            _ => {}
+        }
         let value = match self {
             Written::Value(v) => v,
+            Written::Answer(from) => crate::query::landed(from),
+            Written::Own(_) | Written::Add(_) => return,
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<crate::clock::Instant> =
                     std::sync::OnceLock::new();

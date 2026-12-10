@@ -420,6 +420,8 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
+    // The title's queries open here go on in the next part.
+    let open_queries = crate::query::hand_over(current);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -438,6 +440,7 @@ fn cut(this: This, wait: ValueWait) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
+        crate::query::take_over(host, open_queries);
     }
 }
 
@@ -1712,22 +1715,49 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _ = (this, x, y, z, flags);
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+/// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
+/// (`crate::query`, with `VICTORY_OCCLUSION_QUERIES`). Its call by type is
+/// counted either way (`crate::query::note_begin`).
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    crate::query::note_begin(kind);
+    #[cfg(windows)]
+    if crate::query::occlusion_queries()
+        && let Some(host) = host_list(this)
+    {
+        crate::query::begin(host, heap, kind, index);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, index);
+}
+
+/// `EndQuery(heap, type, index)`, likewise.
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(windows)]
+    if crate::query::occlusion_queries()
+        && let Some(host) = host_list(this)
+    {
+        crate::query::end(host, heap, kind, index);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
-/// each query's result into the buffer once the list has run. Timestamps
-/// (type 2) are the GPU clock then; occlusion counts (0) say a million
-/// samples passed and binary occlusion (1) visible, so nothing is culled
-/// by a query.
-/// shortcut: no query runs on the host GPU; results are plausible values,
-/// not measured ones (time spans come out as the submission's length).
+/// each query's result into the buffer once the list has run. Occlusion
+/// counts (0) of an occlusion heap are the answers the host counted
+/// (`crate::query`, with `VICTORY_OCCLUSION_QUERIES`), each as it is when
+/// this list has run: the lists that counted them ran before it.
+/// Otherwise timestamps (type 2) are the GPU clock then; occlusion counts
+/// of a heap the layer does not answer say a million samples passed and
+/// binary occlusion (1) visible, so nothing is culled by a query.
+/// shortcut: timestamps, binary occlusion and pipeline statistics are not
+/// run on the host GPU; their results are plausible values, not measured
+/// ones (time spans come out as the submission's length).
 extern "system" fn resolve_queries(
     this: This,
-    _heap: This,
+    heap: This,
     kind: u32,
-    _first: u32,
+    first: u32,
     count: u32,
     buffer: This,
     offset: u64,
@@ -1739,6 +1769,28 @@ extern "system" fn resolve_queries(
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
+    if crate::query::occlusion_queries()
+        && let Some((answers, at)) = crate::query::resolved(heap, kind, first, count)
+    {
+        let Some(end) = offset.checked_add(at.len() as u64 * 8) else {
+            return;
+        };
+        if end > size {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(list) = host_list(this) {
+            list.queries().hold(answers);
+        }
+        #[cfg(not(windows))]
+        let _ = answers;
+        for (i, &from) in at.iter().enumerate() {
+            // SAFETY: inside the buffer, checked above.
+            let to = unsafe { data.add((offset + i as u64 * 8) as usize) };
+            defer_write(this, to as u64, Written::Answer(from), 8);
+        }
+        return;
+    }
     let (what, bytes) = match kind {
         OCCLUSION => (Written::Value(1 << 20), 8),
         BINARY => (Written::Value(1), 8),
@@ -2233,6 +2285,8 @@ extern "system" fn execute_indirect(
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
     #[cfg(windows)]
+    let mut queried = false;
+    #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2243,6 +2297,7 @@ extern "system" fn execute_indirect(
         } else {
             *kind
         };
+        queried = matches!(kind, 0 | 1 | 10);
         with_state_held(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
@@ -2256,6 +2311,16 @@ extern "system" fn execute_indirect(
     }
     if ran {
         return;
+    }
+    // A dropped draw inside the title's occlusion queries: they note it
+    // (`crate::query::drawn`), so a query whose draws none reached the
+    // host keeps the old answer instead of counting zero.
+    #[cfg(windows)]
+    if queried
+        && crate::query::occlusion_queries()
+        && let Some(host) = host_list(this)
+    {
+        crate::query::drawn(host, false, || "not drawn".to_owned());
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -2586,8 +2651,8 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, begin_query as *const ()),            // 0xe0 BeginQuery
+    (29, end_query as *const ()),              // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310

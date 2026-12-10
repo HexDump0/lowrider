@@ -6687,6 +6687,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
+            crate::query::drawn(list, false, || "not drawn".to_owned());
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -6799,6 +6800,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
+            crate::query::drawn(list, false, || "not drawn".to_owned());
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -6817,8 +6819,16 @@ impl State {
     }
 
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
-    /// if its shaders can store to buffers).
+    /// if its shaders can store to buffers). The title's occlusion queries
+    /// open on the list note it (`crate::query::drawn`); the compute half
+    /// of an emulated mesh execution is no draw of the title's.
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
+        if p.is_none_or(|p| !p.compute) {
+            crate::query::drawn(list, true, || match p {
+                Some(p) => p.name.clone(),
+                None => "not drawn".to_owned(),
+            });
+        }
         #[cfg(feature = "diagnostics")]
         self.follow(list, false, "after");
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {

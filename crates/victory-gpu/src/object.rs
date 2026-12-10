@@ -62,6 +62,12 @@ impl Object {
             refs: AtomicU32::new(0),
         }
     }
+
+    /// Whether this object's table is `table`'s: which kind of object it
+    /// is, for the query heaps (`crate::query`).
+    pub(crate) fn of_table<const N: usize>(&self, table: &'static Table<N>) -> bool {
+        self.functions == table.0.as_ptr()
+    }
 }
 
 pub(crate) type This = *const Object;
