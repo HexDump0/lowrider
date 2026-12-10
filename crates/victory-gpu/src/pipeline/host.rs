@@ -762,7 +762,12 @@ fn emulated_mesh(
 ) -> Option<HostPipeline> {
     // Mesh as vertex shader (`VICTORY_MESH_VS`) where the program has the
     // pair and the draw is indexed; the usual pair where that is refused.
-    if victory_shader::emit::mesh_vs_on() && crate::host::mesh_indexed() {
+    // `VICTORY_MESH_VS_DRAW=0`: the pairs stay translated (same cache), the
+    // usual pair draws: a quick A/B without translating again.
+    static DRAW_AS_VS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let draw_as_vs = *DRAW_AS_VS
+        .get_or_init(|| std::env::var_os("VICTORY_MESH_VS_DRAW").is_none_or(|v| v != "0"));
+    if victory_shader::emit::mesh_vs_on() && draw_as_vs && crate::host::mesh_indexed() {
         if let Some(p) = emulated_mesh_with(shaders, ms, ps, g, aniso_point_mip_supported, true) {
             return Some(p);
         }
