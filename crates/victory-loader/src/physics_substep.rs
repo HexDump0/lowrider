@@ -52,6 +52,79 @@ const MOST: u32 = 8;
 const SETTLED: u32 = 30;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// `VICTORY_PHYSICS_SUBSTEP_REWIND` (on by default): before each extra step the simulation's two
+/// frame counters go back one, so they still move one a frame and every step stamps the same number.
+static REWIND: AtomicBool = AtomicBool::new(true);
+/// The simulation's frame counters: +0x9dd71a8 (bumped at its start, the top bit kept) and
+/// +0x6d82780 (bumped at its end, skipping 0).
+const COUNTER_START: usize = 0x9dd_71a8;
+const COUNTER_END: usize = 0x6d8_2780;
+
+/// `VICTORY_PHYSICS_SUBSTEP_BRACKET` (on by default): each extra step gets the physics job
+/// phases' frame bracket the title puts around its one simulation (`CPhysics::Update`
+/// +0x390df70): the phase manager (`[+0x99a9f80]`) closed (+0x2064e30: waits for its last
+/// phase), reset (+0x2064dc0) and phase 0 started (+0x2064de0). A job group runs once per
+/// bracket: without it the second simulation kicked groups already run this frame and waited
+/// for them forever (12-10 stack dump: title-main in +0x674a90 waiting on `[P+0x9b0]`).
+static BRACKET: AtomicBool = AtomicBool::new(true);
+const PHASES: usize = 0x99a_9f80;
+const PHASES_CLOSE: usize = 0x206_4e30;
+const PHASES_RESET: usize = 0x206_4dc0;
+const PHASES_START: usize = 0x206_4de0;
+
+unsafe fn rebracket(base: usize) {
+    // SAFETY: the title's phase manager pointer and its three functions, `fn(manager)`,
+    // called on the update thread as `CPhysics::Update` calls them.
+    unsafe {
+        let manager = ((base + PHASES) as *const usize).read_volatile();
+        if manager == 0 {
+            return;
+        }
+        let f = |at: usize| -> extern "system" fn(usize) { std::mem::transmute(base + at) };
+        f(PHASES_CLOSE)(manager);
+        f(PHASES_RESET)(manager);
+        f(PHASES_START)(manager);
+    }
+}
+
+/// Inside an extra simulation step (for [`watch_extra_step`]).
+static IN_EXTRA: AtomicBool = AtomicBool::new(false);
+
+/// Diagnostic: once, if an extra step has not returned 5 s after it began, every thread's stack
+/// goes to the log ([`crate::dump_stacks`]), to see what it waits on.
+fn watch_extra_step() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if !IN_EXTRA.load(Ordering::Acquire) {
+                continue;
+            }
+            let since = std::time::Instant::now();
+            while IN_EXTRA.load(Ordering::Acquire) && since.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if IN_EXTRA.load(Ordering::Acquire) {
+                eprintln!("VIctory: physics substeps: an extra step has not returned in 5 s; stacks follow");
+                crate::dump_stacks();
+                return;
+            }
+        });
+    });
+}
+
+/// The two counters one step back, as the title's simulation bumps them forward.
+unsafe fn rewind_counters(base: usize) {
+    let start = (base + COUNTER_START) as *mut u32;
+    let end = (base + COUNTER_END) as *mut u32;
+    // SAFETY: the title's counters in its image, written by this (the update) thread.
+    unsafe {
+        let s = start.read_volatile();
+        start.write_volatile((s & 0x8000_0000) | (s.wrapping_sub(1) & 0x7fff_ffff));
+        let e = end.read_volatile().wrapping_sub(1);
+        end.write_volatile(if e == 0 { u32::MAX } else { e });
+    }
+}
 /// The longest step, seconds (f32 bits).
 static LONGEST: AtomicU32 = AtomicU32::new(0);
 static COPY: AtomicBool = AtomicBool::new(true);
@@ -123,9 +196,19 @@ extern "system" fn simulate(step: f32) {
     // SAFETY: the title's own floats in its image, written by its update
     // thread, which this is (the call came from `CPhysics::Update`).
     let (had_step, had_rate) = unsafe { (at(FRAME_STEP).read(), at(FRAME_RATE).read()) };
-    for _ in 0..n {
+    for i in 0..n {
         // SAFETY: as above.
         unsafe {
+            if i > 0 && REWIND.load(Ordering::Relaxed) {
+                rewind_counters(base);
+            }
+            if i > 0 {
+                IN_EXTRA.store(true, Ordering::Release);
+                watch_extra_step();
+                if BRACKET.load(Ordering::Relaxed) {
+                    rebracket(base);
+                }
+            }
             if copy {
                 at(STEP_COPY).write_volatile(part);
             }
@@ -135,6 +218,7 @@ extern "system" fn simulate(step: f32) {
             }
         }
         run(part);
+        IN_EXTRA.store(false, Ordering::Release);
     }
     // SAFETY: as above.
     unsafe {
@@ -209,6 +293,8 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         LONGEST.store((ms as f32 / 1000.0).to_bits(), Ordering::Relaxed);
         COPY.store(flag("VICTORY_PHYSICS_SUBSTEP_COPY", true), Ordering::Relaxed);
         GLOBAL.store(flag("VICTORY_PHYSICS_SUBSTEP_GLOBAL", false), Ordering::Relaxed);
+        REWIND.store(flag("VICTORY_PHYSICS_SUBSTEP_REWIND", true), Ordering::Relaxed);
+        BRACKET.store(flag("VICTORY_PHYSICS_SUBSTEP_BRACKET", true), Ordering::Relaxed);
         let at = base + call_at;
         let place = crate::console_insn::near(at).ok_or("no room for code near the title's")?;
         let stub = onward(simulate as *const () as usize);
@@ -231,6 +317,133 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             tracing::warn!(why, "physics substeps: not hooked");
             println!("physics substeps: not hooked: {why}");
         }
+    }
+}
+
+/// `VICTORY_BOAT_SUBSTEP_MS=<20-67>` (off without it): the boats' floating
+/// pose in steps no longer than asked. Found 12-10 with `VICTORY_CALL_TRACE` on
+/// the region water sampler (+0x51dcff0, ~950 calls a second at the start
+/// scene's bay): boats away from the player are placed, not simulated. Per
+/// boat and frame, +0x53c3980 calls +0x786650 (`this` the boat, `rdx` the
+/// pose out, `r8` the pose in, 64-byte matrices; `xmm3` the step: the frame
+/// step +0xabbef4c there; three more on the stack) and sets the entity's
+/// matrix to what came out (+0x515d3b0); +0x2898c0 does the same with its own
+/// step. +0x786650 samples the water under the hull and moves the pose
+/// towards it with terms of the step (`exp`), and keeps state in the boat
+/// (+0x8f0..): at a 100 ms step each wave throws the boat higher (calm at
+/// 67 ms, 12-08). Here both calls run it `n` times with `step / n`, each pose
+/// out the next one in. Nothing of the physics world runs more often
+/// ([`apply_asked`] and a stage-level try froze the title).
+const BOAT_POSE: usize = 0x78_6650;
+const BOAT_POSE_BYTES: [u8; 10] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+const BOAT_SITES: [usize; 2] = [0x53c_3a6b, 0x28_a406];
+static BOAT_LONGEST: AtomicU32 = AtomicU32::new(0);
+static BOAT_CALLS: AtomicU64 = AtomicU64::new(0);
+static BOAT_CUT: AtomicU64 = AtomicU64::new(0);
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Pose([f32; 16]);
+
+type PoseFn = extern "system" fn(usize, *mut Pose, *const Pose, f32, usize, usize, usize);
+
+extern "system" fn boat_pose(boat: usize, out: *mut Pose, pose_in: *const Pose, step: f32, a5: usize, a6: usize, a7: usize) {
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: the title's function, called as the title calls it.
+    let run: PoseFn = unsafe { std::mem::transmute(base + BOAT_POSE) };
+    let longest = f32::from_bits(BOAT_LONGEST.load(Ordering::Relaxed));
+    let n = steps(step, longest);
+    let calls = BOAT_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    // Diagnostic (`VICTORY_BOAT_POSE_FREEZE=1`): every such boat keeps the pose it had.
+    static FREEZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FREEZE.get_or_init(|| std::env::var("VICTORY_BOAT_POSE_FREEZE").is_ok_and(|v| v.trim() == "1"))
+        && !out.is_null()
+        && !pose_in.is_null()
+    {
+        // SAFETY: the title's two 64-byte poses.
+        unsafe { out.write_unaligned(pose_in.read_unaligned()) };
+        if calls % 4096 == 1 {
+            // SAFETY: as above.
+            let m = unsafe { pose_in.read_unaligned() }.0;
+            tracing::info!(boat = format_args!("{boat:#x}"), x = m[12], y = m[13], z = m[14], "boat pose frozen (VICTORY_BOAT_POSE_FREEZE)");
+        }
+        return;
+    }
+    if calls % 2048 == 1 && !pose_in.is_null() {
+        // SAFETY: the title's 64-byte pose.
+        let m = unsafe { pose_in.read_unaligned() }.0;
+        tracing::info!(boat = format_args!("{boat:#x}"), x = m[12], y = m[13], z = m[14], step_ms = step * 1000.0, "boat pose: a boat placed");
+    }
+    if n == 1 || out.is_null() || pose_in.is_null() {
+        run(boat, out, pose_in, step, a5, a6, a7);
+    } else {
+        BOAT_CUT.fetch_add(1, Ordering::Relaxed);
+        let part = step / n as f32;
+        // SAFETY: the title's 64-byte pose, read before anything writes `out`.
+        let mut current = unsafe { pose_in.read_unaligned() };
+        for _ in 0..n {
+            run(boat, out, &raw const current, part, a5, a6, a7);
+            // SAFETY: the pose the title's function just wrote.
+            current = unsafe { out.read_unaligned() };
+        }
+    }
+    if calls.is_power_of_two() && calls >= 256 {
+        tracing::info!(
+            calls,
+            cut = BOAT_CUT.load(Ordering::Relaxed),
+            last_steps = n,
+            last_step_ms = format_args!("{:.1}", step * 1000.0),
+            "boat pose substeps (VICTORY_BOAT_SUBSTEP_MS)"
+        );
+    }
+}
+
+/// Places [`boat_pose`] when `VICTORY_BOAT_SUBSTEP_MS` asks.
+pub unsafe fn apply_boats(base: usize, size: usize) {
+    let Some(ms) = std::env::var("VICTORY_BOAT_SUBSTEP_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|ms| (20..=67).contains(ms))
+    else {
+        return;
+    };
+    let placed = (|| {
+        let bytes = |at: usize, len: usize| -> Result<&[u8], &'static str> {
+            if at + len > size {
+                return Err("outside the image");
+            }
+            // SAFETY: inside the mapped image (checked above).
+            Ok(unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) })
+        };
+        if bytes(BOAT_POSE, 10)? != BOAT_POSE_BYTES {
+            return Err("the title's boat pose function is not the one known (another build?)");
+        }
+        for site in BOAT_SITES {
+            let b = bytes(site, 5)?;
+            let rel = i32::from_le_bytes(b[1..5].try_into().map_err(|_| "short")?);
+            if b[0] != 0xe8 || (site as i64 + 5 + i64::from(rel)) as usize != BOAT_POSE {
+                return Err("the title's bytes are not the boat pose call (another build?)");
+            }
+        }
+        BASE.store(base, Ordering::Relaxed);
+        BOAT_LONGEST.store((ms as f32 / 1000.0).to_bits(), Ordering::Relaxed);
+        for site in BOAT_SITES {
+            let at = base + site;
+            let place = crate::console_insn::near(at).ok_or("no room for code near the title's")?;
+            let stub = onward(boat_pose as *const () as usize);
+            let new = call(at, place).ok_or("the stub is out of a call's reach")?;
+            // SAFETY: our own code memory, which nothing runs yet.
+            unsafe { std::ptr::copy_nonoverlapping(stub.as_ptr(), place as *mut u8, stub.len()) };
+            // SAFETY: the title's code, which nothing runs yet: the call's five bytes.
+            if !unsafe { crate::descriptor_sites::write_code(at, &new, 5) } {
+                return Err("the code could not be made writable");
+            }
+        }
+        Ok(())
+    })();
+    match placed {
+        Ok(()) => tracing::info!(ms, "boat pose substeps: hooked (VICTORY_BOAT_SUBSTEP_MS)"),
+        Err(why) => tracing::warn!(why, "boat pose substeps: not hooked"),
     }
 }
 

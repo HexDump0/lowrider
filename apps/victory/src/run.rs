@@ -436,6 +436,9 @@ pub fn run(
         // without it): boats calm at a long frame step.
         // SAFETY: as above.
         unsafe { victory_loader::physics_substep::apply_asked(image.base(), size) };
+        // The boats' floating pose in short steps (VICTORY_BOAT_SUBSTEP_MS, off without it).
+        // SAFETY: as above.
+        unsafe { victory_loader::physics_substep::apply_boats(image.base(), size) };
         // SAFETY: as above.
         unsafe { victory_loader::call_trace::apply_asked(image.base(), size) };
     }
