@@ -646,7 +646,17 @@ impl Work for Job {
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
-        let (most, most_lists) = crate::host::JOINS;
+        // Executes that follow one another on a queue joined in one
+        // (bandaid `LARP_EXEC_BATCH`, dsvk/bandaid, GPL-3.0-or-later; here
+        // `crate::host::JOINS` since long before, with
+        // `VICTORY_PARTS_ONE_CALL` for the one-call sending): prepared
+        // together and sent behind one another. `VICTORY_EXEC_BATCH=0`
+        // turns the joining off; unset keeps it, as it was.
+        let (most, most_lists) = if exec_batches() {
+            crate::host::JOINS
+        } else {
+            (1, 0)
+        };
         if most < 2 {
             return Err(next);
         }
@@ -803,6 +813,13 @@ impl Work for Job {
         crate::port_journal::set_mark(0);
         STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
+}
+
+/// Whether following submissions are joined in one (`VICTORY_EXEC_BATCH=0`
+/// turns it off; unset, it is on, as it was). Read once.
+fn exec_batches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXEC_BATCH").is_none_or(|v| v != "0"))
 }
 
 static LANE: Lane<Job> = Lane::new();
