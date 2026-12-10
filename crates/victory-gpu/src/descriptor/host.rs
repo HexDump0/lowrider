@@ -166,6 +166,50 @@ impl Made {
     }
 }
 
+/// Whether `VICTORY_HEAP_LOOKS=lean` asks the heap pass not to look again
+/// at a slot it made itself (bandaid `LARP_HEAP_LOOKS=lean`, off by
+/// default). Read once.
+pub(crate) fn looks_lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_HEAP_LOOKS")
+            .is_ok_and(|v| matches!(v.trim(), "lean" | "1"));
+        if on {
+            tracing::info!(
+                "heap pass: a slot the pass itself makes is not looked at again by the next pass (VICTORY_HEAP_LOOKS=lean)"
+            );
+        }
+        on
+    })
+}
+
+thread_local! {
+    /// With [`looks_lean`]: the host heap (its address) and the title slot,
+    /// plus one, that the heap pass on this thread is looking at now;
+    /// (0, 0) outside the pass's looks.
+    static PASS_MAKING: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Whether the heap pass on this thread is looking at slot `index` of host
+/// heap `heap` (its address) now.
+#[inline]
+pub(crate) fn pass_making(heap: usize, index: u32) -> bool {
+    PASS_MAKING.get() == (heap, index.wrapping_add(1))
+}
+
+/// Says the heap pass on this thread is looking at slot `index` of host
+/// heap `heap` now (its address), for [`HostHeap::note_buffer`].
+#[inline]
+pub(crate) fn set_pass_making(heap: usize, index: u32) {
+    PASS_MAKING.set((heap, index.wrapping_add(1)));
+}
+
+/// Clears what [`set_pass_making`] said.
+#[inline]
+pub(crate) fn clear_pass_making() {
+    PASS_MAKING.set((0, 0));
+}
+
 pub(crate) struct HostHeap {
     pub(crate) materials: crate::material_demand::Demand,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
@@ -3052,6 +3096,12 @@ impl HostHeap {
         self.changed.take()
     }
 
+    /// Whether the heap pass on this thread is making slot `index` of this
+    /// host heap now (`VICTORY_HEAP_LOOKS=lean`, [`set_pass_making`]).
+    fn pass_making(&self, index: u32) -> bool {
+        looks_lean() && pass_making(std::ptr::from_ref(self) as usize, index)
+    }
+
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
@@ -3177,7 +3227,13 @@ impl HostHeap {
         } else {
             self.buffers.remove(index)
         };
-        if was {
+        // `VICTORY_HEAP_LOOKS=lean` (bandaid, dsvk/bandaid,
+        // GPL-3.0-or-later): with it, a slot the heap pass itself made is
+        // not put among the changed, so the next pass does not look at it
+        // again only to find it made as it was. Whatever changes it later
+        // (the title writes the slot again, a release ends its view) names
+        // it as before.
+        if was && !self.pass_making(index) {
             self.changed.put(index);
         }
         stale
@@ -5589,6 +5645,24 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pass_making_names_only_the_slot_being_looked_at() {
+        // `VICTORY_HEAP_LOOKS=lean`: the marker the heap pass sets while it
+        // looks at one slot of one heap, and clears after.
+        clear_pass_making();
+        assert!(!pass_making(0x1000, 3));
+        set_pass_making(0x1000, 3);
+        assert!(pass_making(0x1000, 3));
+        assert!(!pass_making(0x1000, 4));
+        assert!(!pass_making(0x2000, 3));
+        // Slot u32::MAX wraps to 0, still distinct from slot 0 of no look
+        // at another heap.
+        set_pass_making(0x1000, u32::MAX);
+        assert!(pass_making(0x1000, u32::MAX));
+        clear_pass_making();
+        assert!(!pass_making(0x1000, u32::MAX));
+    }
 
     #[test]
     fn made_lock_padding_preserves_stripes_and_small_heap_layout() {

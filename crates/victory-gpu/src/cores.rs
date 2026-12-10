@@ -178,6 +178,75 @@ fn fast_sets(sets: &[(u32, u8, u8)]) -> Vec<u32> {
     fast_by_cache(sets, L3.get_or_init(l3_of_sets))
 }
 
+/// The first hardware thread of each core among the fastest class (all of
+/// them where every class is alike): two sets share a core when their core
+/// index agrees. Empty where no core has two threads, so nothing is asked
+/// for on a host without simultaneous multithreading. Ported from bandaid
+/// (`LARP_CORES=smt`, dsvk/bandaid, GPL-3.0-or-later): on such a host the
+/// threads a frame waits for get a core of their own each instead of
+/// sharing one with a sibling thread.
+fn smt_first_sets(sets: &[(u32, u8, u8)]) -> Vec<u32> {
+    let fast = fast_by_class(sets);
+    let pool: Vec<&(u32, u8, u8)> = if fast.is_empty() {
+        sets.iter().collect()
+    } else {
+        sets.iter().filter(|s| fast.contains(&s.0)).collect()
+    };
+    let mut firsts: Vec<(u8, u32)> = Vec::new();
+    for &&(id, _, core) in &pool {
+        match firsts.iter_mut().find(|(c, _)| *c == core) {
+            Some((_, first)) => *first = (*first).min(id),
+            None => firsts.push((core, id)),
+        }
+    }
+    if firsts.len() == pool.len() {
+        return Vec::new();
+    }
+    firsts.sort_unstable();
+    firsts.into_iter().map(|(_, id)| id).collect()
+}
+
+/// The sets of the slowest class, where there is a slower class than the
+/// fastest. Empty where every class is alike.
+fn slow_by_class(sets: &[(u32, u8, u8)]) -> Vec<u32> {
+    let (Some(fastest), Some(slowest)) = (
+        sets.iter().map(|c| c.1).max(),
+        sets.iter().map(|c| c.1).min(),
+    ) else {
+        return Vec::new();
+    };
+    if slowest == fastest {
+        return Vec::new();
+    }
+    sets.iter().filter(|c| c.1 == slowest).map(|c| c.0).collect()
+}
+
+/// Whether `VICTORY_CORES=smt` asks for the first hardware thread of each
+/// fast core (bandaid `LARP_CORES=smt`, off by default). Read once.
+fn cores_smt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_CORES")
+            && std::env::var("VICTORY_CORES").is_ok_and(|v| v.trim() == "smt");
+        if on {
+            tracing::info!(
+                "frame threads kept on the first hardware thread of each fast core (VICTORY_CORES=smt)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `VICTORY_XLATE_PLACE=slow-first` asks for threads nobody waits
+/// for on the slowest class of cores (bandaid `LARP_XLATE_PLACE=slow-first`,
+/// off by default). Read once.
+pub(crate) fn xlate_place_slow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_XLATE_PLACE").is_ok_and(|v| v.trim() == "slow-first")
+    })
+}
+
 /// Asks the system to run the calling thread on the fast cores only, where
 /// the processor has two kinds: the threads a frame waits for one by one,
 /// and those they share their work with. Not those that work beside the rest
@@ -193,7 +262,16 @@ pub(crate) fn keep_on_fast_cores(what: &str) {
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
     let (fast, of) = FAST.get_or_init(|| {
         let sets = cpu_sets();
-        (fast_sets(&sets), sets.len())
+        // `VICTORY_CORES=smt`: the first hardware thread of each fast core,
+        // also where the cores are otherwise alike (a 4-core/8-thread host
+        // has one class and one cache, so the sets above are empty there).
+        let picked = if cores_smt() {
+            let smt = smt_first_sets(&sets);
+            if smt.is_empty() { fast_sets(&sets) } else { smt }
+        } else {
+            fast_sets(&sets)
+        };
+        (picked, sets.len())
     });
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
@@ -212,6 +290,38 @@ pub(crate) fn keep_on_fast_cores(what: &str) {
         fast = fast.len(),
         of,
         "the thread is kept on the fast cores"
+    );
+}
+
+/// Asks the system to run the calling thread on the slowest class of cores
+/// only (`VICTORY_XLATE_PLACE=slow-first`, bandaid): work nobody waits for
+/// stays off the cores the frame's threads run on. Where there is one
+/// class, or none is known, nothing is asked for.
+pub(crate) fn keep_on_slow_cores(what: &str) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThreadId, OpenThread, SetThreadSelectedCpuSets, THREAD_SET_LIMITED_INFORMATION,
+    };
+    static SLOW: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
+    let (slow, of) = SLOW.get_or_init(|| {
+        let sets = cpu_sets();
+        (slow_by_class(&sets), sets.len())
+    });
+    if slow.is_empty() {
+        return;
+    }
+    // SAFETY: our own thread; the handle stays open.
+    let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+    if thread.is_null() {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the slow cores");
+        return;
+    }
+    // SAFETY: a handle kept open, and the system's own set ids.
+    unsafe { SetThreadSelectedCpuSets(thread, slow.as_ptr(), slow.len() as u32) };
+    tracing::info!(
+        what,
+        slow = slow.len(),
+        of,
+        "the thread is kept on the slow cores"
     );
 }
 
@@ -281,5 +391,34 @@ mod tests {
             .chain((16..24).map(|n| (n, 0, n as u8)))
             .collect();
         assert_eq!(fast_sets(&sets), (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn smt_first_is_one_thread_of_each_core() {
+        // A homogeneous 4-core/8-thread host, sets in order.
+        assert_eq!(smt_first_sets(&alike(8)), [256, 258, 260, 262]);
+        // Set ids need not be in order: the lowest of each core wins.
+        let shuffled = [(9, 0, 1), (4, 0, 0), (7, 0, 1), (2, 0, 0)];
+        assert_eq!(smt_first_sets(&shuffled), [2, 7]);
+        // No core has two threads: nothing to ask for.
+        let single = [(1, 0, 0), (2, 0, 1), (3, 0, 2)];
+        assert!(smt_first_sets(&single).is_empty());
+        assert!(smt_first_sets(&[]).is_empty());
+        // Only the fastest class: eight fast sets on four cores, slow ones
+        // on their own cores beside them.
+        let hybrid: Vec<(u32, u8, u8)> = (0..8)
+            .map(|n| (n, 1, n as u8 / 2))
+            .chain((8..12).map(|n| (n, 0, n as u8)))
+            .collect();
+        assert_eq!(smt_first_sets(&hybrid), [0, 2, 4, 6]);
+    }
+
+    #[test]
+    fn slow_cores_are_those_of_the_worst_class() {
+        let hybrid = [(1, 1, 0), (2, 1, 0), (3, 0, 1), (4, 0, 1)];
+        assert_eq!(slow_by_class(&hybrid), [3, 4]);
+        // One class (the 4-core/8-thread host): nothing.
+        assert!(slow_by_class(&alike(8)).is_empty());
+        assert!(slow_by_class(&[]).is_empty());
     }
 }
