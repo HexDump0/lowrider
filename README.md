@@ -34,14 +34,13 @@
     <td width="50%"><img src="docs/art/lowrider/png/loading.png" alt="Loading screen"></td>
   </tr>
   <tr>
-    <td align="center"><sub>Overlay: real fps in yellow, shown fps in cream</sub></td>
-    <td align="center"><sub>First start: shaders built once, resumes if stopped</sub></td>
+    <td align="center"><sub>Overlay</sub></td>
+    <td align="center"><sub>Loading screen</sub></td>
   </tr>
 </table>
 
 > [!NOTE]
-> Made with a lot of AI help (Claude, by Anthropic). Every change was tested and played on a real
-> RX 580, but expect rough edges.
+> Made with a lot of AI help. Tested on a real RX 580.
 
 > [!IMPORTANT]
 > No game files included. Bring your own legal copy. Not affiliated with the game's developer or
