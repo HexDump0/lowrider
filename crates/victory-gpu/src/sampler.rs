@@ -54,15 +54,20 @@ impl Fields {
         } else {
             finite_lod(self.max_lod, min_lod).max(min_lod)
         };
+        // `VICTORY_MIP_BIAS`: only plain filtering samplers whose LOD range is not flat and
+        // that are not point samplers take the upscaler's offset.
+        let point = !aniso && self.min == 0 && self.mag == 0;
+        let biased = reduction == 0 && self.mip != 0 && max_lod > min_lod && !point;
+        let offset = if biased { mip_bias() } else { 0.0 };
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
             MipLODBias: if self.bias.is_nan() {
-                0.0
+                offset.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
             } else {
-                self.bias
+                (self.bias + offset)
                     .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
             },
             MaxAnisotropy: if aniso {
@@ -80,6 +85,29 @@ impl Fields {
             MaxLOD: max_lod,
         }
     }
+}
+
+/// `VICTORY_MIP_BIAS=<offset>` (off unless set): a texture LOD offset added to the title's
+/// sampler descriptors (not the immediate samplers of shader code, which are part of
+/// pipelines), so textures under an upscaler are picked for the output size rather than the
+/// smaller render size. `auto-soft`: log2(2/3) = -0.585, the low preset's render of 2/3 of the
+/// output (AMD's FSR / Intel's XeSS formula, log2(render / display)); a number sets the offset
+/// (negative = sharper). Comparison, minimum/maximum, point and flat-LOD samplers are kept as
+/// the title made them. After egemego's `LARP_MIP_BIAS` (larp, GPL-3.0-or-later).
+fn mip_bias() -> f32 {
+    static BIAS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *BIAS.get_or_init(|| {
+        let v = std::env::var("VICTORY_MIP_BIAS").unwrap_or_default();
+        let bias = match v.trim() {
+            "" | "0" | "off" => 0.0,
+            "auto-soft" => (2.0f32 / 3.0).log2(),
+            n => n.parse::<f32>().ok().filter(|b| b.is_finite()).unwrap_or(0.0).clamp(-4.0, 4.0),
+        };
+        if bias != 0.0 {
+            tracing::info!(bias, "texture LOD offset added to the title's samplers (VICTORY_MIP_BIAS)");
+        }
+        bias
+    })
 }
 
 /// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.

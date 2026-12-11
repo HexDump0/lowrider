@@ -157,6 +157,94 @@ fn group_line(i: usize, g: &Group) -> String {
     format!("g{i} left={} a={} worker={} first={} preds={:?}", g.left as i16, g.a, g.worker, g.first, g.preds)
 }
 
+/// The kick (+0x2b5780, `fn(manager, node index, batch)`): its entry is hooked for the dump
+/// ([`kick_seen`]) to learn who starts each node of the physics graph. Its first eleven bytes
+/// (four pushes and `sub rsp, 0xac8`) move into the stub.
+const KICK: usize = 0x2b_5780;
+const KICK_PROLOGUE: [u8; 11] = [0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xc8, 0x0a, 0x00, 0x00];
+/// Kicks of the physics graph seen since the last [`point`], in order.
+static KICKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static KICK_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Called at the kick's entry with its arguments and the caller's return address.
+extern "system" fn kick_seen(p: usize, idx: usize, batch: usize, ret: usize) {
+    if !(2..=3).contains(&STAGE.load(Ordering::Acquire)) {
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    let idx = idx & 0xffff_ffff;
+    // SAFETY: the title's phase manager and its nodes, read racily (a diagnostic).
+    let line = unsafe {
+        let phys: usize = rd(base + PHASES);
+        if p != phys || p == 0 {
+            return;
+        }
+        let n = (rd::<u32>(p + 0x3c) as usize).min(MAX_NODES);
+        let nodes: usize = rd(p + 0x40);
+        let q: usize = if idx < n { rd(nodes + 8 * idx) } else { 0 };
+        let (kind, state, count, f6) = if q == 0 {
+            (0xff, 0, 0, 0)
+        } else {
+            (rd::<u8>(q + 0xe0), rd::<u32>(q + 0xf0), rd::<u16>(q + 0x70), rd::<u8>(q + 0xf6))
+        };
+        let tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+        format!(
+            "  kick#{} n{idx} kind={kind} state={state} count={} f6={f6:#x} batch={} from +{:#x} tid={tid} ph968={}",
+            KICK_SEQ.fetch_add(1, Ordering::Relaxed),
+            count as i16,
+            batch != 0,
+            ret.wrapping_sub(base).wrapping_sub(5),
+            rd::<u32>(p + 0x968) as i32,
+        )
+    };
+    KICKS.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+}
+
+/// Hooks the kick's entry for [`kick_seen`]. Whether it did.
+///
+/// # Safety
+/// As [`apply_asked`].
+unsafe fn hook_kick(base: usize, size: usize) -> bool {
+    let at = base + KICK;
+    if KICK + KICK_PROLOGUE.len() > size {
+        return false;
+    }
+    // SAFETY: inside the mapped image.
+    if unsafe { std::slice::from_raw_parts(at as *const u8, KICK_PROLOGUE.len()) } != KICK_PROLOGUE {
+        tracing::warn!("physics graph dump: the kick's entry is not the known one (another build?)");
+        return false;
+    }
+    let Some(place) = crate::console_insn::near(at) else {
+        return false;
+    };
+    let mut stub: Vec<u8> = vec![
+        0x51, 0x52, 0x41, 0x50, 0x41, 0x51, // push rcx, rdx, r8, r9
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 0x28
+        0x4c, 0x8b, 0x4c, 0x24, 0x48, // mov r9, [rsp+0x48] (the return address)
+        0x48, 0xb8, // mov rax, kick_seen
+    ];
+    stub.extend((kick_seen as usize as u64).to_le_bytes());
+    stub.extend([
+        0xff, 0xd0, // call rax
+        0x48, 0x83, 0xc4, 0x28, // add rsp, 0x28
+        0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, // pop r9, r8, rdx, rcx
+    ]);
+    stub.extend(KICK_PROLOGUE);
+    stub.extend([0x48, 0xb8]); // mov rax, the kick after its prologue
+    stub.extend(((at + KICK_PROLOGUE.len()) as u64).to_le_bytes());
+    stub.extend([0xff, 0xe0]); // jmp rax
+    let Ok(rel) = i32::try_from(place as i64 - (at as i64 + 5)) else {
+        return false;
+    };
+    // SAFETY: our own code memory, which nothing runs yet.
+    unsafe { std::ptr::copy_nonoverlapping(stub.as_ptr(), place as *mut u8, stub.len()) };
+    let [a, b, c, d] = rel.to_le_bytes();
+    let mut jump = vec![0xe9, a, b, c, d];
+    jump.resize(KICK_PROLOGUE.len(), 0x90);
+    // SAFETY: the title's code, which nothing runs yet: the prologue's eleven bytes.
+    unsafe { crate::descriptor_sites::write_code(at, &jump, jump.len()) }
+}
+
 /// One point of the frame: the whole table the first time, then the changes.
 fn point(name: &str) {
     let stage = STAGE.load(Ordering::Acquire);
@@ -172,6 +260,14 @@ fn point(name: &str) {
     // SAFETY: as above.
     let now = unsafe { snap(p) };
     let mut out = String::new();
+    let kicks = std::mem::take(&mut *KICKS.lock().unwrap_or_else(|e| e.into_inner()));
+    if !kicks.is_empty() {
+        out += &format!("physics graph kicks before \"{name}\" (frame {}):\n", stage - 1);
+        for k in &kicks {
+            out += k;
+            out += "\n";
+        }
+    }
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     match last.as_ref() {
         None => {
@@ -307,7 +403,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             return;
         }
     }
+    // SAFETY: the caller's.
+    let kicks = unsafe { hook_kick(base, size) };
     STAGE.store(1, Ordering::Release);
-    tracing::info!("physics graph dump: bracket calls hooked (VICTORY_PHYSICS_GRAPH_DUMP)");
+    tracing::info!(kicks, "physics graph dump: bracket calls hooked (VICTORY_PHYSICS_GRAPH_DUMP)");
     println!("physics graph dump: on");
 }
