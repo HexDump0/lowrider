@@ -144,6 +144,10 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// Show the loading screen while it works (what `run` asks for;
+        /// VICTORY_LOADING_SCREEN=0 turns it off).
+        #[arg(long)]
+        screen: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -245,7 +249,8 @@ fn main() -> Result<()> {
             again,
             used,
             these,
-        } => warm::run(jobs, limit, again, used, these),
+            screen,
+        } => warm::run(jobs, limit, again, used, these, screen),
         Command::Run {
             exe,
             unimplemented,

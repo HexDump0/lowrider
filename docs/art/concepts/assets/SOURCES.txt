@@ -1,0 +1,7 @@
+Photos (public domain per their Wikimedia Commons / LOC pages):
+- Miamiatnightpink.jpg: Miami at night, Marc Averette
+- court-of-florida.jpg: Court of Florida sign, Pensacola, Carol M. Highsmith (LOC)
+- mugshot-panel.png, polaris-panel.png: rendered panels for the banner. The graphics card photo in
+  mugshot-panel.png is a placeholder of unknown licence; replace before publishing.
+Fonts:
+- fonts/Oswald[wght].ttf: Oswald, SIL Open Font License 1.1 (Google Fonts)

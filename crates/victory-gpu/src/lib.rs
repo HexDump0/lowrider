@@ -19,6 +19,8 @@
 mod ambient;
 #[cfg(windows)]
 mod bench;
+#[cfg(windows)]
+mod brand;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -55,6 +57,9 @@ mod inplace;
 mod jobs;
 #[cfg(windows)]
 mod lightprobe;
+/// The first-launch loading screen shown while pipelines are made.
+#[cfg(windows)]
+pub mod loading;
 pub(crate) mod list;
 #[cfg(windows)]
 mod material_demand;

@@ -804,6 +804,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             "FidelityFX rejected dispatch dimensions outside the context's allocations");
         return PARAMETER;
     };
+    victory_gpu::external::note_upscale(dispatch.render_size, output_size);
     let list = dispatch.list.cast::<Object>().cast_const();
     victory_gpu::external::record(list, |list| {
         record_dispatch(list, host, context, &ctx, &mut dispatch, output_size)

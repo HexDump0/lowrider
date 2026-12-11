@@ -126,6 +126,33 @@ pub fn set_upscaler_version(version: String) {
     let _ = UPSCALER_VERSION.set(version);
 }
 
+/// The upscaler's input and output sizes at its last dispatch, packed as
+/// render w, render h, output w, output h (16 bits each); 0 before one.
+static UPSCALED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notes the sizes a host upscaler dispatch was given: the overlay shows
+/// them (`VICTORY_FFX_SCALE` changes the render size the loader alone does
+/// not know).
+pub fn note_upscale(render: [u32; 2], output: [u32; 2]) {
+    let p = |v: u32| u64::from(v.min(0xffff));
+    let packed = p(render[0]) | p(render[1]) << 16 | p(output[0]) << 32 | p(output[1]) << 48;
+    UPSCALED.store(packed, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The sizes [`note_upscale`] last noted: render and output.
+pub(crate) fn upscaled() -> Option<([u32; 2], [u32; 2])> {
+    let v = UPSCALED.load(std::sync::atomic::Ordering::Relaxed);
+    let at = |s: u32| ((v >> s) & 0xffff) as u32;
+    (v != 0).then(|| ([at(0), at(16)], [at(32), at(48)]))
+}
+
+/// The host upscaler's version cut to major.minor (`"3.1"`), if one was made.
+pub(crate) fn upscaler_version() -> Option<&'static str> {
+    let v = UPSCALER_VERSION.get()?;
+    let end = v.match_indices('.').nth(1).map_or(v.len(), |(i, _)| i);
+    Some(&v[..end])
+}
+
 /// Returns `"FSR 3"` if a 3.x host upscaler was selected, otherwise `"FSR 4"`.
 pub(crate) fn upscaler_label() -> (&'static str, &'static str) {
     match UPSCALER_VERSION.get() {

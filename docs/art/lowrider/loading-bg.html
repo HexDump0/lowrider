@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Lowrider loading screen background (text drawn live)</title>
+<style>
+@font-face{font-family:Oswald;src:url("../concepts/assets/fonts/Oswald[wght].ttf")}
+html,body{margin:0;background:#000;width:1920px;height:1080px;overflow:hidden}
+svg{position:absolute;inset:0}
+.logo{position:absolute;left:64px;bottom:64px;width:420px}
+.tip{position:absolute;right:64px;bottom:64px;width:760px;background:rgba(11,11,15,.82);padding:22px 28px 26px;font-family:Oswald;color:#f4f1ea}
+.tip h2{margin:0 0 6px;font-weight:600;font-size:26px;letter-spacing:.06em;color:#ffb347}
+.tip p{margin:0;font-weight:400;font-size:24px;line-height:1.4}
+.prog{margin-top:18px;display:flex;justify-content:space-between;font-weight:500;font-size:19px;letter-spacing:.05em;color:#c9c4ba}
+.bar{height:8px;background:#2a2730;margin-top:8px}
+.bar i{display:block;height:100%;width:38%;background:linear-gradient(90deg,#ff3f7a,#ffb347)}
+</style></head><body>
+<svg width="1920" height="1080" viewBox="0 0 1920 1080">
+  <defs>
+    <filter id="grade" color-interpolation-filters="sRGB" x="0" y="0" width="100%" height="100%">
+      <feColorMatrix in="SourceGraphic" type="saturate" values="0" result="g"/>
+      <feComponentTransfer in="g" result="m">
+        <feFuncR type="table" tableValues="0.05 0.56 1.00 1.00 1.00"/>
+        <feFuncG type="table" tableValues="0.11 0.11 0.35 0.69 0.95"/>
+        <feFuncB type="table" tableValues="0.16 0.23 0.29 0.29 0.84"/>
+      </feComponentTransfer>
+      <feComposite in="m" in2="SourceGraphic" operator="arithmetic" k1="0" k2=".92" k3=".08" k4="0"/>
+    </filter>
+    <linearGradient id="fade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset=".55" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity=".7"/>
+    </linearGradient>
+  </defs>
+  <!-- Court of Florida sign, Pensacola (Carol M. Highsmith, public domain) -->
+  <svg width="1920" height="1080" viewBox="600 180 3000 1688" preserveAspectRatio="xMidYMid slice">
+    <image href="../concepts/assets/court-of-florida.jpg" width="3840" height="2652" filter="url(#grade)"/>
+  </svg>
+  <rect width="1920" height="1080" fill="url(#fade)"/>
+</svg>
+<img class="logo" src="stacked.svg" alt="">
+<div class="tip" style="height:174px"></div>
+</body></html>

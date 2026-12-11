@@ -23,13 +23,13 @@ tempfile.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = ["dep:png", "dep:tempfile"]
+diagnostics = ["dep:tempfile"]
 
 [lints]
 workspace = true
 
 [target.'cfg(windows)'.dependencies]
-png = { version = "0.18.1", optional = true }
+png = "0.18.1"
 tempfile = { workspace = true, optional = true }
 mimalloc = "0.1.52"
 libmimalloc-sys = { version = "0.1.49", features = ["extended", "arena"] }

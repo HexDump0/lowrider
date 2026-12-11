@@ -49,6 +49,7 @@ pub fn run(
     again: bool,
     used: bool,
     these: Option<String>,
+    screen: bool,
 ) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
@@ -129,6 +130,12 @@ pub fn run(
         given_up.len(),
         all.len()
     );
+    // The loading screen, for a real wait (not a top-up of a few).
+    let screen = (screen
+        && all.len() >= 200
+        && std::env::var("VICTORY_LOADING_SCREEN").map_or(true, |v| v != "0"))
+    .then(|| victory_hle::loading::show(all.len()))
+    .flatten();
     let progress = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(
@@ -168,6 +175,9 @@ pub fn run(
             state.0.push(ms);
             state.1 += usize::from(!there);
             let count = state.0.len();
+            if let Some(screen) = &screen {
+                screen.set(count);
+            }
             let elapsed = began.elapsed();
             let timed = native.is_some() && {
                 let period = elapsed.as_secs() as usize / 3;

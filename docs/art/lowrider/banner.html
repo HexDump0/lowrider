@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Lowrider banner</title>
+<style>
+/* Pricedown (Typodermic Desktop EULA): used only to render this PNG; the font file stays out of the repo */
+@font-face{font-family:Pricedown;src:url("../../../local/rx580-tools/fonts/Pricedown Bl.otf")}
+@font-face{font-family:Oswald;src:url("../concepts/assets/fonts/Oswald[wght].ttf")}
+html,body{margin:0;background:#000}svg{display:block}
+</style></head><body>
+<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1200" viewBox="0 0 2400 1200">
+<defs>
+  <!-- one grade for every photo: navy -> wine -> hot pink -> orange -> cream, mixed 70/30 with the original -->
+  <filter id="grade" color-interpolation-filters="sRGB" x="0" y="0" width="100%" height="100%">
+    <feColorMatrix in="SourceGraphic" type="saturate" values="0" result="g"/>
+    <feComponentTransfer in="g" result="m">
+      <feFuncR type="table" tableValues="0.05 0.56 1.00 1.00 1.00"/>
+      <feFuncG type="table" tableValues="0.11 0.11 0.35 0.69 0.95"/>
+      <feFuncB type="table" tableValues="0.16 0.23 0.29 0.29 0.84"/>
+    </feComponentTransfer>
+    <feComposite in="m" in2="SourceGraphic" operator="arithmetic" k1="0" k2=".7" k3=".3" k4="0"/>
+  </filter>
+  <filter id="gradeLight" color-interpolation-filters="sRGB" x="0" y="0" width="100%" height="100%">
+    <feColorMatrix in="SourceGraphic" type="saturate" values="0" result="g"/>
+    <feComponentTransfer in="g" result="m">
+      <feFuncR type="table" tableValues="0.05 0.56 1.00 1.00 1.00"/>
+      <feFuncG type="table" tableValues="0.11 0.11 0.35 0.69 0.95"/>
+      <feFuncB type="table" tableValues="0.16 0.23 0.29 0.29 0.84"/>
+    </feComponentTransfer>
+    <feComposite in="m" in2="SourceGraphic" operator="arithmetic" k1="0" k2=".45" k3=".55" k4="0"/>
+  </filter>
+  <linearGradient id="sunset" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#ff3f7a"/><stop offset=".55" stop-color="#ff7a4f"/><stop offset="1" stop-color="#ffb347"/>
+  </linearGradient>
+  <filter id="grain" x="0" y="0" width="100%" height="100%">
+    <feTurbulence type="fractalNoise" baseFrequency=".7" numOctaves="2" seed="5"/><feColorMatrix type="saturate" values="0"/>
+  </filter>
+</defs>
+
+<rect width="2400" height="1200" fill="#0b0b0f"/>
+
+<!-- 1. the suspect (hero) -->
+<svg x="14" y="14" width="1480" height="746" viewBox="180 60 2040 1028" preserveAspectRatio="xMidYMid slice">
+  <image href="../concepts/assets/mugshot-panel.png" width="2400" height="1200" filter="url(#gradeLight)"/>
+</svg>
+
+<!-- 2. Miami at night, pink tower (Marc Averette, public domain) -->
+<svg x="1508" y="14" width="878" height="586" viewBox="700 0 1500 1000" preserveAspectRatio="xMidYMid slice">
+  <image href="../concepts/assets/Miamiatnightpink.jpg" width="2560" height="1920" filter="url(#grade)"/>
+</svg>
+
+<!-- 3. Court of Florida motel sign (Carol M. Highsmith, public domain) -->
+<svg x="1508" y="614" width="878" height="572" viewBox="1000 620 2050 1340" preserveAspectRatio="xMidYMid slice">
+  <image href="../concepts/assets/court-of-florida.jpg" width="3840" height="2652" filter="url(#grade)"/>
+</svg>
+
+<!-- 4. title panel -->
+<rect x="14" y="774" width="986" height="412" fill="url(#sunset)"/>
+<rect x="14" y="774" width="986" height="412" filter="url(#grain)" opacity=".12" style="mix-blend-mode:overlay"/>
+<g font-family="Pricedown">
+  <text x="507" y="1010" text-anchor="middle" font-size="236" fill="#0b0b0f" stroke="#0b0b0f" stroke-width="26" stroke-linejoin="round">LOWRIDER</text>
+  <text x="507" y="1010" text-anchor="middle" font-size="236" fill="#fff6ea">LOWRIDER</text>
+  <text x="507" y="1120" text-anchor="middle" font-size="84" fill="#0b0b0f" stroke="#0b0b0f" stroke-width="14" stroke-linejoin="round" letter-spacing="2">RX 580 BUILD</text>
+  <text x="507" y="1120" text-anchor="middle" font-size="84" fill="#ffe14d" letter-spacing="2">RX 580 BUILD</text>
+</g>
+
+<!-- 5. Ocean Drive deco at night -->
+<svg x="1014" y="774" width="480" height="412" viewBox="420 170 760 652" preserveAspectRatio="xMidYMid slice">
+  <image href="../concepts/assets/polaris-panel.png" width="1600" height="800" filter="url(#gradeLight)"/>
+</svg>
+
+<rect width="2400" height="1200" filter="url(#grain)" opacity=".08" style="mix-blend-mode:overlay"/>
+</svg>
+</body></html>

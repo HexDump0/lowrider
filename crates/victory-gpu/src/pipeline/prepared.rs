@@ -373,7 +373,7 @@ fn default_jobs(cpus: usize, memory: usize) -> usize {
 pub(super) fn warm() -> io::Result<()> {
     let jobs = jobs();
     let status = std::process::Command::new(std::env::current_exe()?)
-        .args(["warm", "--jobs", &jobs.to_string()])
+        .args(["warm", "--screen", "--jobs", &jobs.to_string()])
         .status()?;
     if status.success() {
         Ok(())

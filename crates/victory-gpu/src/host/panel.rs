@@ -1,5 +1,5 @@
-//! Live translucent rounded-corner TrueType statistics HUD (`VICTORY_PANEL=1` or
-//! `VICTORY_PANEL=compact` or `fps`).
+//! Live statistics overlay in the Lowrider look (`VICTORY_PANEL=1` or
+//! `VICTORY_PANEL=compact` or `fps`); art: `docs/art/lowrider/`.
 //!
 //! Hotkeys (only while the game window has focus):
 //! - `F3` (tap): hide / show.
@@ -16,11 +16,11 @@
 //! (`VICTORY_MENU_FILE`), saved at once; they apply at the next start. The
 //! game still receives the keys while the menu is open.
 //!
-//! Renders real anti-aliased monospace TrueType text (`DejaVu Sans Mono` via GDI
-//! into a 32-bit memory DIB) and alpha-blends it into a corner of the swapchain
-//! backbuffer with an analytical SDF rounded rectangle, hairline border, and
-//! smoked-glass translucent backdrop (~76% opacity). Every text slot is
-//! measured: a value that would not fit is drawn tighter instead of cut.
+//! Drawn with GDI into a 32-bit memory DIB (Oswald, embedded: `brand`),
+//! with the baked badge on top, every 250 ms, and blended into a corner of
+//! the swapchain backbuffer as smoked glass (84% opacity, the badge solid).
+//! Every text slot is measured: a value that would not fit is drawn tighter
+//! instead of cut.
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::core::{PCSTR, PCWSTR, s, w};
+use windows::core::{PCSTR, s};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
@@ -44,6 +44,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
+use crate::brand;
 use victory_core::menu;
 
 const EVERY: Duration = Duration::from_millis(250);
@@ -63,24 +64,26 @@ const MODE_COMPACT: u8 = 2;
 const MODE_MENU: u8 = 3;
 /// Just the frame rate.
 const MODE_FPS: u8 = 4;
-const FPS_SIZE: (u32, u32) = (170, 30);
-/// The first run's notice, a box at the bottom left.
+const FPS_SIZE: (u32, u32) = (300, 56);
+/// The first run's notice, a box at the bottom right.
 const MODE_NOTICE: u8 = 5;
-const NOTICE_SIZE: (u32, u32) = (360, 82);
-/// Width in units, and the most setting rows shown at once (more scroll).
-const MENU_WIDE: u32 = 660;
+const NOTICE_SIZE: (u32, u32) = (560, 150);
+/// Width in design pixels, and the most setting rows shown at once (more
+/// scroll).
+const MENU_WIDE: u32 = 880;
 const MENU_ROWS: usize = 22;
-/// Units: the title, a row, and the description and footer below the rows.
-const MENU_HEAD: u32 = 28;
-const MENU_ROW: u32 = 15;
-const MENU_FOOT: u32 = 104;
+/// Design pixels: the title, a row, and the description and footer below
+/// the rows.
+const MENU_HEAD: u32 = 44;
+const MENU_ROW: u32 = 22;
+const MENU_FOOT: u32 = 148;
 
 /// The character width in pixels that fits the menu in the window: about
 /// 62% of its height and 72% of its width, never under the panel's own size.
 fn menu_advance(width: u32, height: u32, rows: usize) -> i32 {
     let (wide, tall) = menu_size(rows);
-    let by_height = height as f64 * 0.62 * 6.0 / f64::from(tall);
-    let by_width = width as f64 * 0.72 * 6.0 / f64::from(wide);
+    let by_height = height as f64 * 0.62 * 8.0 / f64::from(tall);
+    let by_width = width as f64 * 0.72 * 8.0 / f64::from(wide);
     (by_height.min(by_width).round() as i32).clamp(base_advance(height), ADVANCE_MAX)
 }
 
@@ -92,10 +95,11 @@ fn menu_size(rows: usize) -> (u32, u32) {
     )
 }
 
-/// Layout size in units. One unit is a sixth of a regular-font character's
-/// width on both axes, so the panel always scales evenly.
-const FULL_SIZE: (u32, u32) = (560, 98);
-const COMPACT_SIZE: (u32, u32) = (330, 46);
+/// Layout size in design pixels: the art's at a 1080p output
+/// (`docs/art/lowrider/hud.css`); the panel scales evenly with
+/// [`scale_of`].
+const FULL_SIZE: (u32, u32) = (760, 280);
+const COMPACT_SIZE: (u32, u32) = (420, 145);
 /// Gap to both screen edges of whichever corner the panel sits in.
 const MARGIN: i32 = 12;
 /// Character width in pixels, the panel's size, from smallest to largest.
@@ -108,13 +112,10 @@ const RETIRE_AFTER: u32 = 64;
 const CORNER_RIGHT: u8 = 1;
 const CORNER_BOTTOM: u8 = 2;
 
-const BG_R: u8 = 14;
-const BG_G: u8 = 16;
-const BG_B: u8 = 22;
 
 const SHADER_SRC: &str = r#"
 #define RS "RootConstants(num32BitConstants=3, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
-cbuffer Size : register(b0) { float2 panel_size; float scale; };
+cbuffer Size : register(b0) { float2 uv_max; float unused; };
 Texture2D<float4> hud : register(t0);
 SamplerState samp : register(s0);
 
@@ -128,32 +129,11 @@ V vs(uint id : SV_VertexID) {
     return v;
 }
 
-float rounded_box_sdf(float2 p, float2 half_size, float radius) {
-    float2 q = abs(p) - half_size + radius;
-    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
-}
-
+// The painted panel carries its own alpha (GdiSurface::finish); the part
+// of the texture in use is [0, uv_max).
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
-    float2 px = v.uv * panel_size;
-    float2 half_size = panel_size * 0.5;
-    float sdf = rounded_box_sdf(px - half_size, half_size - 0.5, 8.0 * scale);
-    float mask = 1.0 - smoothstep(-0.75, 0.75, sdf);
-    if (mask <= 0.001) discard;
-
-    float3 base_bg = float3(14.0 / 255.0, 16.0 / 255.0, 22.0 / 255.0);
-    float3 col = hud.SampleLevel(samp, v.uv, 0).rgb;
-
-    float diff = max(abs(col.r - base_bg.r), max(abs(col.g - base_bg.g), abs(col.b - base_bg.b)));
-    float fg = saturate(diff * 8.0);
-    float alpha = lerp(0.76, 0.98, fg) * mask;
-
-    float edge = sdf / scale;
-    float border = smoothstep(-1.6, -0.6, edge) * (1.0 - smoothstep(-0.4, 0.6, edge));
-    col = lerp(col, float3(0.42, 0.46, 0.56), border * 0.55);
-    alpha = max(alpha, border * 0.55 * mask);
-
-    return float4(col, alpha);
+    return hud.SampleLevel(samp, v.uv * uv_max, 0);
 }
 "#;
 
@@ -491,33 +471,13 @@ impl Hotkeys {
     }
 }
 
-const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
-}
-
-const COL_BG: COLORREF = rgb(BG_R, BG_G, BG_B);
-const COL_TRACK: COLORREF = rgb(24, 27, 36);
-const COL_RULE: COLORREF = rgb(62, 68, 84);
-const COL_DIM: COLORREF = rgb(146, 154, 168);
-const COL_TEXT: COLORREF = rgb(236, 240, 246);
-const COL_GREEN: COLORREF = rgb(92, 222, 130);
-const COL_AMBER: COLORREF = rgb(240, 190, 78);
-const COL_RED: COLORREF = rgb(236, 86, 86);
-const COL_CYAN: COLORREF = rgb(104, 206, 244);
-/// Graph bars of ordinary frames, and the footer's quiet text.
-const COL_BAR: COLORREF = rgb(118, 160, 206);
-const COL_FAINT: COLORREF = rgb(104, 112, 128);
-/// The graph's guides, and the empty part of a meter.
-const COL_GUIDE: COLORREF = rgb(188, 196, 212);
-const COL_METER: COLORREF = rgb(46, 51, 64);
-
 fn pct_col(pct: f64, warn: f64, crit: f64) -> COLORREF {
     if pct >= crit {
-        COL_RED
+        brand::BAD
     } else if pct >= warn {
-        COL_AMBER
+        brand::WARN
     } else {
-        COL_GREEN
+        brand::INK
     }
 }
 
@@ -665,6 +625,19 @@ fn count(n: u64) -> String {
     }
 }
 
+/// `n` with thousands separated by commas: "109,444".
+fn count_commas(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// What renders the title's frame below the output size, and at what scale.
 struct Upscaler {
     scale: f32,
@@ -758,7 +731,8 @@ struct Snapshot {
     hitches_10s: usize,
     output_size: [u32; 2],
     render_size: [u32; 2],
-    upscaler: &'static Upscaler,
+    /// "FSR 3.1", or the title's own upscaler.
+    upscaler_name: String,
     sys_cpu_pct: f64,
     c: [f64; COUNTERS],
     dropped: u64,
@@ -778,19 +752,19 @@ struct Snapshot {
 struct GdiSurface {
     w: u32,
     h: u32,
-    wide: i32,
-    /// Width in pixels of ten regular-font characters; a unit is a sixth of
-    /// a character on both axes.
-    ten_chars: i32,
+    /// Pixels per design pixel: the art (`docs/art/lowrider/hud.css`) is
+    /// drawn for a 1080p output at 1.0.
+    scale: f32,
     dc: HDC,
     bmp: HBITMAP,
     old_bmp: HGDIOBJ,
-    font_big: HFONT,
-    font_small: HFONT,
-    font_head: HFONT,
-    font_bold: HFONT,
-    font_reg: HFONT,
-    bits: *const u8,
+    /// Fonts made so far, by pixel size and weight.
+    fonts: std::cell::RefCell<Vec<(i32, brand::Weight, HFONT)>>,
+    /// Rectangles drawn opaque (the badge), in pixels.
+    solid: std::cell::RefCell<Vec<RECT>>,
+    /// Width in pixels the content uses (the fps mode is as wide as its text).
+    used_w: std::cell::Cell<u32>,
+    bits: *mut u8,
 }
 
 // SAFETY: owned exclusively by `Panel` under the presenter mutex.
@@ -801,109 +775,32 @@ impl Drop for GdiSurface {
         // SAFETY: resources created by `GdiSurface::new`.
         unsafe {
             let _ = SelectObject(self.dc, self.old_bmp);
-            let _ = DeleteObject(self.font_big.into());
-            let _ = DeleteObject(self.font_small.into());
-            let _ = DeleteObject(self.font_head.into());
-            let _ = DeleteObject(self.font_bold.into());
-            let _ = DeleteObject(self.font_reg.into());
+            for (_, _, f) in self.fonts.borrow().iter() {
+                let _ = DeleteObject((*f).into());
+            }
             let _ = DeleteObject(self.bmp.into());
             let _ = DeleteDC(self.dc);
         }
     }
 }
 
-fn make_font(height: i32, weight: i32, face: PCWSTR) -> HFONT {
-    // SAFETY: plain GDI TrueType font creation.
-    unsafe {
-        CreateFontW(
-            -height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_TT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY,
-            (FIXED_PITCH.0 | FF_MODERN.0) as u32,
-            face,
-        )
-    }
+/// Pixels per design pixel for a character width of `advance` (8 at 1080p).
+fn scale_of(advance: i32) -> f32 {
+    advance as f32 / 8.0
 }
-
-fn text_width(dc: HDC, font: HFONT, s: &[u16]) -> i32 {
-    let mut size = windows::Win32::Foundation::SIZE::default();
-    // SAFETY: valid memory DC and font.
-    unsafe {
-        let _ = SelectObject(dc, font.into());
-        let _ = GetTextExtentPoint32W(dc, s, &mut size);
-    }
-    size.cx
-}
-
-/// A regular font whose characters are `advance` pixels wide (DejaVu Sans
-/// Mono's are 0.602 em, rounded by GDI), its em height and the width of ten
-/// characters. Falls back to the nearest it found for another face.
-fn font_for_advance(dc: HDC, face: PCWSTR, advance: i32) -> (HFONT, i32, i32) {
-    let ten: Vec<u16> = "0000000000".encode_utf16().collect();
-    let mut height = (advance * 1000 + 301) / 602;
-    let mut tried: Option<(HFONT, i32, i32)> = None;
-    for _ in 0..4 {
-        let font = make_font(height, FW_NORMAL.0 as i32, face);
-        let ten_chars = text_width(dc, font, &ten).max(10);
-        let got = (ten_chars + 5) / 10;
-        let better = tried
-            .as_ref()
-            .is_none_or(|t| (got - advance).abs() < ((t.2 + 5) / 10 - advance).abs());
-        if better {
-            if let Some((old, _, _)) = tried.replace((font, height, ten_chars)) {
-                // SAFETY: a font this function made and no DC holds selected.
-                unsafe {
-                    let _ = DeleteObject(old.into());
-                }
-            }
-        } else {
-            // SAFETY: as above.
-            unsafe {
-                let _ = DeleteObject(font.into());
-            }
-        }
-        if got == advance {
-            break;
-        }
-        height += if got < advance { 1 } else { -1 };
-    }
-    tried.expect("one font was made")
-}
-
 
 impl GdiSurface {
+    /// A surface `wide` x `tall` design pixels at `advance`'s scale.
     fn new(wide: u32, tall: u32, advance: i32) -> Option<Self> {
+        let scale = scale_of(advance);
+        let w = ((wide as f32 * scale).round() as u32).max(1);
+        let h = ((tall as f32 * scale).round() as u32).max(1);
         // SAFETY: self-contained GDI memory DC + top-down 32-bit BGRA DIB section.
         unsafe {
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
                 return None;
             }
-            let face = w!("DejaVu Sans Mono");
-            let (font_reg, em, ten_chars) = font_for_advance(dc, face, advance);
-            let font_bold = make_font(em, FW_BOLD.0 as i32, face);
-            let font_head = make_font((em * 6 + 2) / 5, FW_BOLD.0 as i32, face);
-            let font_big = make_font((em * 23 + 5) / 10, FW_BOLD.0 as i32, face);
-            let font_small = make_font((em * 4 + 2) / 5, FW_NORMAL.0 as i32, face);
-            let unit = |v: u32| ((v as i32 * ten_chars * 2 + 60).div_euclid(120)) as u32;
-            let (w, h) = (unit(wide), unit(tall));
-            let free = || {
-                let _ = DeleteObject(font_big.into());
-                let _ = DeleteObject(font_small.into());
-                let _ = DeleteObject(font_head.into());
-                let _ = DeleteObject(font_bold.into());
-                let _ = DeleteObject(font_reg.into());
-                let _ = DeleteDC(dc);
-            };
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -919,12 +816,12 @@ impl GdiSurface {
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
             let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
             else {
-                free();
+                let _ = DeleteDC(dc);
                 return None;
             };
             if bits.is_null() {
                 let _ = DeleteObject(bmp.into());
-                free();
+                let _ = DeleteDC(dc);
                 return None;
             }
             let old_bmp = SelectObject(dc, bmp.into());
@@ -932,98 +829,121 @@ impl GdiSurface {
             Some(Self {
                 w,
                 h,
-                wide: wide as i32,
-                ten_chars,
+                scale,
                 dc,
                 bmp,
                 old_bmp,
-                font_big,
-                font_small,
-                font_head,
-                font_bold,
-                font_reg,
+                fonts: Default::default(),
+                solid: Default::default(),
+                used_w: std::cell::Cell::new(w),
                 bits: bits.cast(),
             })
         }
     }
 
-    /// Units (six per regular character, on both axes) to pixels.
-    fn px(&self, v: i32) -> i32 {
-        (v * self.ten_chars * 2 + 60).div_euclid(120)
+    /// Design pixels to pixels.
+    fn s(&self, v: f32) -> i32 {
+        (v * self.scale).round() as i32
     }
 
-    fn fill_px(&self, r: RECT, col: COLORREF) {
-        // SAFETY: valid memory DC owned by `self`.
-        unsafe {
-            let brush = CreateSolidBrush(col);
-            FillRect(self.dc, &r, brush);
-            let _ = DeleteObject(brush.into());
+    /// Pixels to design pixels.
+    fn d(&self, px: i32) -> f32 {
+        px as f32 / self.scale
+    }
+
+    fn font(&self, size: f32, weight: brand::Weight) -> HFONT {
+        let px = self.s(size).max(4);
+        let mut fonts = self.fonts.borrow_mut();
+        if let Some(&(_, _, f)) = fonts.iter().find(|(p, w, _)| *p == px && *w == weight) {
+            return f;
         }
+        let f = brand::font(px, weight);
+        fonts.push((px, weight, f));
+        f
     }
 
-    fn fill_rect(&self, x0: i32, y0: i32, x1: i32, y1: i32, col: COLORREF) {
-        self.fill_px(
-            RECT {
-                left: self.px(x0),
-                top: self.px(y0),
-                right: self.px(x1),
-                bottom: self.px(y1),
-            },
+    /// Letter spacing of `em` (as CSS `letter-spacing`) at `size`, in pixels.
+    fn spacing(&self, size: f32, em: f32) -> i32 {
+        (size * em * self.scale).round() as i32
+    }
+
+    fn clear(&self) {
+        brand::fill(self.dc, 0, 0, self.w as i32, self.h as i32, brand::COL_BG);
+        self.solid.borrow_mut().clear();
+        self.used_w.set(self.w);
+    }
+
+    fn fill(&self, x0: f32, y0: f32, x1: f32, y1: f32, col: COLORREF) {
+        brand::fill(self.dc, self.s(x0), self.s(y0), self.s(x1), self.s(y1), col);
+    }
+
+    /// Text of `size` design pixels, capitals centred on `mid`, from `x`,
+    /// within `max_w`; returns the width drawn in design pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn text(&self, size: f32, weight: brand::Weight, x: f32, mid: f32, max_w: f32, s: &str, col: COLORREF, em: f32) -> f32 {
+        let font = self.font(size, weight);
+        let px = brand::text(
+            self.dc,
+            font,
+            self.s(x),
+            self.s(mid),
+            self.s(x + max_w) - self.s(x),
+            s,
             col,
+            self.spacing(size, em),
         );
+        self.d(px)
     }
 
-    /// Draw `s` in a slot `max_w` units wide; returns the drawn width in
-    /// units. Text that is too long is first drawn with tighter character
-    /// spacing (up to a third of a character each), and cut with "..." only
-    /// past that.
-    fn text(&self, font: HFONT, x: i32, y: i32, max_w: i32, s: &str, col: COLORREF) -> i32 {
-        let mut wide: Vec<u16> = s.encode_utf16().collect();
-        if wide.is_empty() {
-            return 0;
-        }
-        let left = self.px(x);
-        let avail = self.px(x + max_w) - left;
-        let need = text_width(self.dc, font, &wide);
-        let n = wide.len() as i32;
-        let squeeze = if need > avail {
-            ((need - avail + n - 1) / n).min((self.ten_chars / 30).max(1))
-        } else {
-            0
-        };
-        // SAFETY: valid memory DC and font owned by `self`.
-        unsafe {
-            let _ = SelectObject(self.dc, font.into());
-            let _ = SetTextColor(self.dc, col);
-            SetTextCharacterExtra(self.dc, -squeeze);
-            let mut r = RECT {
-                left,
-                top: self.px(y),
-                right: left + avail,
-                bottom: self.px(y + 48),
-            };
-            DrawTextW(
-                self.dc,
-                &mut wide,
-                &mut r,
-                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-            );
-            SetTextCharacterExtra(self.dc, 0);
-        }
-        let drawn = (need - squeeze * n).min(avail);
-        (drawn * 60 + self.ten_chars - 1) / self.ten_chars
+    /// [`Self::text`] ending at `right`; returns the width.
+    #[allow(clippy::too_many_arguments)]
+    fn text_right(&self, size: f32, weight: brand::Weight, right: f32, mid: f32, s: &str, col: COLORREF, em: f32) -> f32 {
+        let font = self.font(size, weight);
+        let px = brand::text_right(self.dc, font, self.s(right), self.s(mid), s, col, self.spacing(size, em));
+        self.d(px)
     }
 
-    /// The frame-time graph in `[gx, gx + gw) x [gy, gy + gh)`: one bar per
-    /// frame (newest at the right), its height the frame's time on a scale
-    /// that fits the recent frames, with guides at 30 and 10 frames a second.
-    /// Bars are coloured by how far a frame strays from the median, not by an
-    /// absolute target: a steady 9 fps reads calm, a hitch stands out.
-    fn graph(&self, s: &Snapshot, gx: i32, gy: i32, gw: i32, gh: i32, labels: bool) {
-        self.fill_rect(gx, gy, gx + gw, gy + gh, COL_TRACK);
-        let n = (gw / 3).max(1) as usize;
-        let skip = s.bars_ms.len().saturating_sub(n);
-        let slice = &s.bars_ms[skip..];
+    fn width(&self, size: f32, weight: brand::Weight, s: &str, em: f32) -> f32 {
+        self.d(brand::width(self.dc, self.font(size, weight), s, self.spacing(size, em)))
+    }
+
+    /// A value with its unit after it on the same baseline: the width.
+    #[allow(clippy::too_many_arguments)]
+    fn value_unit(&self, size: f32, unit_size: f32, x: f32, mid: f32, max_w: f32, value: &str, unit: &str, col: COLORREF) -> f32 {
+        let used = self.text(size, brand::Weight::Semi, x, mid, max_w, value, col, 0.03);
+        if unit.is_empty() {
+            return used;
+        }
+        // Same baseline: capitals are 0.81 em.
+        let unit_mid = mid + (size - unit_size) * 0.81 / 2.0;
+        let gap = 3.0;
+        used + gap
+            + self.text(unit_size, brand::Weight::Medium, x + used + gap, unit_mid, max_w - used - gap, unit, brand::DIM, 0.03)
+    }
+
+    /// The badge, opaque, in `(x, y, w, h)` design pixels.
+    fn badge(&self, x: f32, y: f32, w: f32, h: f32) {
+        let (px, py, pw, ph) = (self.s(x), self.s(y), self.s(x + w) - self.s(x), self.s(y + h) - self.s(y));
+        match brand::badge() {
+            Some(img) => brand::draw_image(self.dc, img, px, py, pw, ph),
+            None => brand::fill(self.dc, px, py, px + pw, py + ph, brand::FG),
+        }
+        self.solid.borrow_mut().push(RECT {
+            left: px,
+            top: py,
+            right: px + pw,
+            bottom: py + ph,
+        });
+    }
+
+    /// The frame-time bars in `(x0..x1, top..bottom)`: one per frame, newest
+    /// at the right, on a scale that fits the recent frames. A frame well
+    /// over the usual (the median) is pink: a steady 9 fps reads calm, a
+    /// hitch stands out.
+    fn bars(&self, s: &Snapshot, x0: f32, x1: f32, top: f32, bottom: f32) {
+        let (bar, gap) = (4.0, 2.0);
+        let n = (((x1 - x0) + gap) / (bar + gap)).floor().max(1.0) as usize;
+        let slice = &s.bars_ms[s.bars_ms.len().saturating_sub(n)..];
         if slice.is_empty() {
             return;
         }
@@ -1036,147 +956,71 @@ impl GdiSurface {
                 .unwrap_or(0.0) as f64
         };
         let median = pick(0.5).max(1.0);
-        let wanted = (pick(0.9) * 1.2).max(40.0);
-        let top = [50.0, 100.0, 150.0, 200.0, 300.0, 500.0, 1000.0]
+        let wanted = (pick(0.9) * 1.6).max(40.0);
+        let top_ms = [50.0, 100.0, 150.0, 200.0, 300.0, 500.0, 1000.0]
             .into_iter()
             .find(|&t| t >= wanted)
             .unwrap_or(1000.0);
-        let y_of = |ms: f64| gy + gh - ((ms / top).clamp(0.0, 1.0) * f64::from(gh)).round() as i32;
-        let start = n - slice.len();
+        let h = bottom - top;
+        // Right-aligned: the newest bar ends at `x1`.
+        let first = x1 - slice.len() as f32 * (bar + gap) + gap;
         for (i, &ft) in slice.iter().enumerate() {
             let ft = f64::from(ft);
-            let x = gx + ((start + i) as i32) * 3;
-            let y = y_of(ft).min(gy + gh - 1);
-            let col = if ft > median * 2.2 && ft > 60.0 {
-                COL_RED
-            } else if ft > median * 1.45 && ft > 40.0 {
-                COL_AMBER
-            } else {
-                COL_BAR
-            };
-            self.fill_rect(x, y, x + 2, gy + gh, col);
+            let x = first + i as f32 * (bar + gap);
+            let frac = (ft / top_ms).clamp(0.04, 1.0) as f32;
+            let col = if ft > median * 1.6 && ft > 40.0 { brand::BAD } else { brand::FG };
+            self.fill(x, bottom - h * frac, x + bar, bottom, col);
         }
-        // Guides over the bars, their frame rates in the gutter to the right
-        // (none on a graph too small to label).
-        for (ms, label) in [(1000.0 / 30.0, "30"), (100.0, "10")] {
-            if labels && ms < top * 0.97 {
-                let y = y_of(ms);
-                let mut x = gx;
-                while x < gx + gw {
-                    self.fill_rect(x, y, (x + 3).min(gx + gw), y + 1, COL_GUIDE);
-                    x += 6;
-                }
-                self.text(self.font_reg, gx + gw + 3, y - 6, 13, label, COL_FAINT);
+    }
+
+    /// One meter row: label, a thin track filled to `frac`, the value
+    /// (right-aligned at `right`) and a dim note after it (a temperature).
+    #[allow(clippy::too_many_arguments)]
+    fn meter(&self, x: f32, right: f32, mid: f32, label: &str, frac: f64, bar: COLORREF, value: &str, value_col: COLORREF, note: Option<String>) {
+        use brand::Weight::*;
+        self.text(15.0, Medium, x, mid, 44.0, label, brand::DIM, 0.08);
+        let mut end = right;
+        if let Some(note) = note {
+            end -= self.text_right(15.0, Medium, end, mid, &note, brand::DIM, 0.03) + 6.0;
+        }
+        end -= self.text_right(15.0, Semi, end, mid, value, value_col, 0.03);
+        // The track ends at the same place on every row, or short of a
+        // value too long for that.
+        let (tx0, tx1) = (x + 52.0, (right - 70.0).min(end - 10.0));
+        self.fill(tx0, mid - 3.0, tx1, mid + 4.0, brand::TRACK);
+        let filled = tx0 + (tx1 - tx0).max(0.0) * frac.clamp(0.0, 1.0) as f32;
+        self.fill(tx0, mid - 3.0, filled, mid + 4.0, bar);
+    }
+
+    /// Sets each pixel's alpha: the badge opaque, the rest the panel's
+    /// smoked glass, more opaque where something is drawn on it.
+    fn finish(&self) {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let solid = self.solid.borrow();
+        let (br, bg, bb) = brand::BG;
+        // SAFETY: the DIB is `w * h * 4` bytes and GDI is done with it.
+        let px = unsafe { std::slice::from_raw_parts_mut(self.bits, w * h * 4) };
+        for y in 0..h {
+            let row = &mut px[y * w * 4..(y + 1) * w * 4];
+            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                let inside = solid.iter().any(|r| {
+                    (x as i32) >= r.left && (x as i32) < r.right && (y as i32) >= r.top && (y as i32) < r.bottom
+                });
+                p[3] = if inside {
+                    255
+                } else {
+                    let diff = (p[0].abs_diff(bb)).max(p[1].abs_diff(bg)).max(p[2].abs_diff(br));
+                    let fg = (f32::from(diff) / 255.0 * 8.0).min(1.0);
+                    ((brand::BG_ALPHA + (0.98 - brand::BG_ALPHA) * fg) * 255.0).round() as u8
+                };
             }
         }
     }
 
-    /// `s` in capitals in the small font, spaced out a little: the labels.
-    /// Returns its width in units.
-    fn caps(&self, x: i32, y: i32, max_w: i32, s: &str, col: COLORREF) -> i32 {
-        let mut wide: Vec<u16> = s.to_uppercase().encode_utf16().collect();
-        if wide.is_empty() || max_w <= 0 {
-            return 0;
-        }
-        let extra = (self.ten_chars / 50).max(1);
-        let left = self.px(x);
-        let avail = self.px(x + max_w) - left;
-        let need = text_width(self.dc, self.font_small, &wide) + extra * wide.len() as i32;
-        // SAFETY: valid memory DC and font owned by `self`.
-        unsafe {
-            let _ = SelectObject(self.dc, self.font_small.into());
-            let _ = SetTextColor(self.dc, col);
-            SetTextCharacterExtra(self.dc, extra);
-            let mut r = RECT {
-                left,
-                top: self.px(y),
-                right: left + avail,
-                bottom: self.px(y + 20),
-            };
-            DrawTextW(
-                self.dc,
-                &mut wide,
-                &mut r,
-                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-            );
-            SetTextCharacterExtra(self.dc, 0);
-        }
-        (need.min(avail) * 60 + self.ten_chars - 1) / self.ten_chars
-    }
-
-    /// One instrument: a label in capitals over a value, its unit after it
-    /// in the small font.
-    fn tile(&self, x: i32, y: i32, w: i32, label: &str, value: &str, unit: &str, col: COLORREF) {
-        self.caps(x, y, w, label, COL_DIM);
-        let used = self.text(self.font_bold, x, y + 9, w, value, col);
-        if !unit.is_empty() {
-            self.text(self.font_small, x + used + 2, y + 11, w - used - 2, unit, COL_DIM);
-        }
-    }
-
-    /// A labelled meter on one line: the label, a thin bar filled to `frac`,
-    /// the value, and a temperature after it when there is one.
-    fn meter(
-        &self,
-        x: i32,
-        y: i32,
-        w: i32,
-        label: &str,
-        frac: f64,
-        value: &str,
-        col: COLORREF,
-        temp: Option<f32>,
-    ) {
-        self.caps(x, y + 1, 28, label, COL_DIM);
-        let (bx, bw) = (x + 30, 44);
-        self.fill_rect(bx, y + 4, bx + bw, y + 7, COL_METER);
-        let filled = (frac.clamp(0.0, 1.0) * f64::from(bw)).round() as i32;
-        if filled > 0 {
-            self.fill_rect(bx, y + 4, bx + filled, y + 7, col);
-        }
-        let vx = bx + bw + 5;
-        let used = self.text(self.font_reg, vx, y, 46, value, col);
-        if let Some(t) = temp {
-            let tcol = if t >= 90.0 {
-                COL_RED
-            } else if t >= 80.0 {
-                COL_AMBER
-            } else {
-                COL_DIM
-            };
-            let tx = vx + used.max(24) + 6;
-            self.text(self.font_reg, tx, y, x + w - tx, &format!("{t:.0}\u{b0}C"), tcol);
-        }
-    }
-
-    /// A label in capitals and a value after it on one line; the next place.
-    fn pair(&self, x: i32, y: i32, right: i32, label: &str, value: &str, col: COLORREF) -> i32 {
-        self.pair_in(self.font_reg, x, y, right, label, value, col)
-    }
-
-    /// [`Self::pair`] with the value in `font`.
-    fn pair_in(&self, font: HFONT, x: i32, y: i32, right: i32, label: &str, value: &str, col: COLORREF) -> i32 {
-        if x + 30 > right {
-            return x;
-        }
-        let used = self.caps(x, y + 1, right - x, label, COL_FAINT);
-        let x = x + used + 4;
-        let dy = if font == self.font_small { 1 } else { 0 };
-        let used = self.text(font, x, y + dy, right - x, value, col);
-        x + used + 14
-    }
-
     fn paint(&self, s: &Snapshot, mode: u8) {
+        use brand::Weight::*;
+        self.clear();
         let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
-        self.fill_px(
-            RECT {
-                left: 0,
-                top: 0,
-                right: self.w as i32,
-                bottom: self.h as i32,
-            },
-            COL_BG,
-        );
         let rate = |fps: f64| {
             if fps >= 99.95 {
                 format!("{fps:.0}")
@@ -1184,25 +1028,37 @@ impl GdiSurface {
                 format!("{fps:.1}")
             }
         };
-        let ms_text = if s.ms >= 99.5 {
-            format!("{:.0} ms", s.ms)
-        } else {
-            format!("{:.1} ms", s.ms)
+        // The shown rate (with generated frames) is whole from 10 up.
+        let shown = |fps: f64| {
+            if fps >= 9.95 {
+                format!("{fps:.0}")
+            } else {
+                format!("{fps:.1}")
+            }
         };
+        let ms = format!("{:.0} MS", s.ms);
 
         if mode == MODE_FPS {
-            let used = self.text(self.font_head, 9, 6, 60, &rate(s.fps), COL_TEXT);
-            let mut x = 9 + used + 4;
-            x += self.caps(x, 10, 30, "fps", COL_DIM) + 10;
+            // "17 SHOWN 8.5 REAL", or "8.5 FPS 118 MS" without frame generation.
+            let mid = 28.0;
+            let mut x = 12.0;
+            let big = |x: f32, v: &str, col| self.text(30.0, Semi, x, mid, 200.0, v, col, 0.03);
+            let lab = |x: f32, v: &str| self.text(14.0, Medium, x, mid + 4.0, 100.0, v, brand::DIM, 0.03);
             match s.fg_fps {
                 Some(fg) => {
-                    x += self.caps(x, 10, 20, "fg", COL_DIM) + 4;
-                    self.text(self.font_bold, x, 8, self.wide - x - 9, &rate(fg), COL_CYAN);
+                    x += big(x, &shown(fg), brand::INK) + 8.0;
+                    x += lab(x, "SHOWN") + 8.0;
+                    x += big(x, &rate(s.fps), brand::REAL) + 8.0;
+                    x += lab(x, "REAL");
                 }
                 None => {
-                    self.text(self.font_reg, x, 8, self.wide - x - 9, &ms_text, COL_DIM);
+                    x += big(x, &rate(s.fps), brand::REAL) + 8.0;
+                    x += lab(x, "FPS") + 8.0;
+                    x += lab(x, &ms);
                 }
             }
+            self.used_w.set((self.s(x + 12.0) as u32).min(self.w));
+            self.finish();
             return;
         }
 
@@ -1221,175 +1077,174 @@ impl GdiSurface {
             0.0
         };
         let ram_col = if s.mem_load_pct >= 92 || gb(s.sys_avail) < 2.0 {
-            COL_RED
+            brand::BAD
         } else if s.mem_load_pct >= 82 || gb(s.sys_avail) < 4.5 {
-            COL_AMBER
+            brand::WARN
         } else {
-            COL_GREEN
+            brand::INK
         };
+        let vram_col = pct_col(vram_pct, 82.0, 91.0);
         let temp_col = |t: Option<f32>| match t {
-            Some(t) if t >= 90.0 => COL_RED,
-            Some(t) if t >= 80.0 => COL_AMBER,
-            _ => COL_TEXT,
+            Some(t) if t >= 90.0 => brand::BAD,
+            Some(t) if t >= 80.0 => brand::WARN,
+            _ => brand::INK,
         };
-        let degrees = |t: Option<f32>| t.map_or_else(|| "--".to_owned(), |t| format!("{t:.0}\u{b0}C"));
+        // ASCII only: "71C".
+        let degrees = |t: Option<f32>| t.map_or_else(|| "--".to_owned(), |t| format!("{t:.0}C"));
+        let fg_state = crate::framegen::hud_tag().trim_start_matches("FG:");
+        let (fg_text, fg_col) = match fg_state {
+            "ON" | "DIRECT" => ("ON", brand::FG),
+            "ML" => ("ML", brand::FG),
+            "OFF" => ("OFF", brand::DIM),
+            other => (other, brand::WARN),
+        };
 
         if mode == MODE_COMPACT {
-            let used = self.text(self.font_head, 9, 3, 54, &rate(s.fps), COL_TEXT);
-            self.caps(9 + used + 4, 7, 30, "fps", COL_DIM);
-            let used = self.text(self.font_small, 10, 20, 44, &ms_text, COL_DIM);
-            if let Some(fg) = s.fg_fps {
-                let x = 10 + used + 8;
-                let used = self.caps(x, 20, 16, "fg", COL_DIM);
-                self.text(self.font_small, x + used + 3, 20, 40, &rate(fg), COL_CYAN);
+            // 420 x 145: badge; the shown rate large with the real one under
+            // it; the graph; then 1% low, temperatures and VRAM.
+            self.badge(0.0, 0.0, 150.0, 30.0);
+            let (big, sub) = match s.fg_fps {
+                Some(fg) => (shown(fg), Some(rate(s.fps))),
+                None => (rate(s.fps), None),
+            };
+            let big_col = if sub.is_some() { brand::INK } else { brand::REAL };
+            let bw = self.text(46.0, Semi, 12.0, 61.0, 140.0, &big, big_col, 0.03);
+            let mut sw = match &sub {
+                Some(real) => {
+                    let w = self.text(15.0, Medium, 12.0, 92.0, 140.0, "SHOWN   REAL ", brand::DIM, 0.03);
+                    w + self.text(15.0, Semi, 12.0 + w, 92.0, 60.0, real, brand::REAL, 0.03)
+                }
+                None => self.text(15.0, Medium, 12.0, 92.0, 140.0, &format!("FPS   {ms}"), brand::DIM, 0.03),
+            };
+            sw = sw.max(bw);
+            self.bars(s, 12.0 + sw + 14.0, 408.0, 46.0, 98.0);
+            self.fill(12.0, 107.0, 408.0, 108.0, brand::RULE);
+            let pairs: [(&str, String, COLORREF); 4] = [
+                ("1% LOW", rate(s.low_1pct_fps), brand::INK),
+                ("CPU", degrees(s.cpu_temp), temp_col(s.cpu_temp)),
+                ("GPU", degrees(s.gpu_temp), temp_col(s.gpu_temp)),
+                ("VRAM", format!("{vram_pct:.0}%"), vram_col),
+            ];
+            let widths: Vec<f32> = pairs
+                .iter()
+                .map(|(l, v, _)| self.width(15.0, Medium, l, 0.03) + 5.0 + self.width(15.0, Semi, v, 0.03))
+                .collect();
+            let gap = (396.0 - widths.iter().sum::<f32>()) / 3.0;
+            let mut x = 12.0;
+            for ((label, value, col), w) in pairs.iter().zip(&widths) {
+                let lw = self.text(15.0, Medium, x, 126.0, 120.0, label, brand::DIM, 0.03);
+                self.text(15.0, Semi, x + lw + 5.0, 126.0, 120.0, value, *col, 0.03);
+                x += w + gap;
             }
-            self.graph(s, 104, 5, self.wide - 113, 22, false);
-            let right = self.wide - 9;
-            let mut x = 9;
-            x = self.pair(x, 32, right, "1% low", &rate(s.low_1pct_fps), COL_TEXT);
-            x = self.pair(x, 32, right, "cpu", &degrees(s.cpu_temp), temp_col(s.cpu_temp));
-            x = self.pair(x, 32, right, "gpu", &degrees(s.gpu_temp), temp_col(s.gpu_temp));
-            let _ = self.pair(x, 32, right, "vram", &format!("{vram_pct:.0}%"), pct_col(vram_pct, 82.0, 91.0));
+            self.finish();
             return;
         }
 
-        // ── The readout: the frame rate, large; the frame time and the
-        // frame generation rate under it ──
-        let used = self.text(self.font_big, 9, 1, 72, &rate(s.fps), COL_TEXT);
-        self.caps(9 + used + 4, 8, 30, "fps", COL_DIM);
-        let used = self.text(self.font_small, 10, 34, 40, &ms_text, COL_DIM);
+        // FULL, 760 x 280.
+        self.badge(0.0, 0.0, 180.0, 36.0);
+        self.text_right(15.0, Regular, 746.0, 18.0, "F1 SETTINGS   F3 HIDE", brand::FAINT, 0.06);
+
+        // The real rate large in yellow; the shown one beside it with frame
+        // generation.
+        let real = rate(s.fps);
+        let rw = self.text(58.0, Semi, 14.0, 88.0, 150.0, &real, brand::REAL, 0.03);
+        let real_label = if s.fg_fps.is_some() {
+            format!("REAL FPS  {ms}")
+        } else {
+            format!("FPS  {ms}")
+        };
+        let lw = self.text(15.0, Medium, 14.0, 125.0, 170.0, &real_label, brand::DIM, 0.08);
+        let mut x = 14.0 + rw.max(lw) + 18.0;
         if let Some(fg) = s.fg_fps {
-            let x = 10 + used + 8;
-            let used = self.caps(x, 34, 16, "fg", COL_DIM);
-            self.text(self.font_small, x + used + 3, 34, 88 - x - used, &rate(fg), COL_CYAN);
+            let sw = self.text(58.0, Semi, x, 88.0, 150.0, &shown(fg), brand::INK, 0.03);
+            let lw = self.text(15.0, Medium, x, 125.0, 170.0, &format!("SHOWN  FG {fg_text}"), brand::DIM, 0.08);
+            x += sw.max(lw) + 18.0;
         }
+        self.bars(s, x, 518.0, 68.0, 126.0);
 
-        // ── The frame-time graph ──
-        let (gx, gw) = (100, 248);
-        self.graph(s, gx, 5, gw, 38, true);
+        // Meters.
+        let (mx, mr) = (536.0, 746.0);
+        self.meter(mx, mr, 58.0, "CPU", s.sys_cpu_pct / 100.0, pct_col(s.sys_cpu_pct, 75.0, 92.0), &format!("{:.0}%", s.sys_cpu_pct), pct_col(s.sys_cpu_pct, 75.0, 92.0), s.cpu_temp.map(|_| degrees(s.cpu_temp)));
+        self.meter(mx, mr, 85.0, "GPU", gpu_pct / 100.0, brand::FG, &format!("{gpu_pct:.0}%"), brand::INK, s.gpu_temp.map(|_| degrees(s.gpu_temp)));
+        self.meter(mx, mr, 112.0, "VRAM", vram_pct / 100.0, vram_col, &format!("{:.1}/{:.1}G", gb(s.vram_used), gb(s.vram_budget)), vram_col, None);
+        self.meter(mx, mr, 139.0, "RAM", ram_pct / 100.0, ram_col, &format!("{:.1}/{:.0}G", gb(sys_used), gb(s.sys_total)), ram_col, None);
 
-        // ── Meters ──
-        let mx = gx + gw + 24;
-        let mw = self.wide - mx - 9;
-        self.meter(mx, 3, mw, "cpu", s.sys_cpu_pct / 100.0, &format!("{:.0}%", s.sys_cpu_pct), pct_col(s.sys_cpu_pct, 75.0, 92.0), s.cpu_temp);
-        self.meter(mx, 14, mw, "gpu", gpu_pct / 100.0, &format!("{gpu_pct:.0}%"), COL_CYAN, s.gpu_temp);
-        self.meter(
-            mx,
-            25,
-            mw,
-            "vram",
-            vram_pct / 100.0,
-            &format!("{:.1}/{:.1}G", gb(s.vram_used), gb(s.vram_budget)),
-            pct_col(vram_pct, 82.0, 91.0),
-            None,
-        );
-        self.meter(
-            mx,
-            36,
-            mw,
-            "ram",
-            ram_pct / 100.0,
-            &format!("{:.1}/{:.0}G", gb(sys_used), gb(s.sys_total)),
-            ram_col,
-            None,
-        );
+        self.fill(14.0, 160.0, 746.0, 161.0, brand::RULE);
 
-        self.fill_rect(9, 51, self.wide - 9, 52, COL_RULE);
-
-        // ── Instruments: what the frames were made of ──
-        let hitches = if s.hitches_10s == 0 { COL_TEXT } else { COL_RED };
+        // Instruments: what the frames were made of.
+        let hitches = if s.hitches_10s == 0 { brand::INK } else { brand::BAD };
         let tiles: [(&str, String, &str, COLORREF); 7] = [
-            ("1% low", rate(s.low_1pct_fps), "fps", COL_TEXT),
-            ("worst", format!("{:.0}", s.worst_ms), "ms", COL_TEXT),
-            ("hitches", s.hitches_10s.to_string(), "/10s", hitches),
-            ("draws", count(s.c[9] as u64), "", COL_TEXT),
-            ("dropped", count(s.dropped), "", if s.dropped == 0 { COL_TEXT } else { COL_AMBER }),
-            ("submit", format!("{:.1}", s.c[0] / 1e3), "ms", COL_TEXT),
-            ("gpu wait", format!("{:.1}", s.c[3] / 1e3), "ms", COL_TEXT),
+            ("1% LOW", rate(s.low_1pct_fps), "FPS", brand::INK),
+            ("WORST", format!("{:.0}", s.worst_ms), "MS", brand::INK),
+            ("HITCHES", s.hitches_10s.to_string(), "/10S", hitches),
+            ("DRAWS", count_commas(s.c[9] as u64), "", brand::INK),
+            ("DROPPED", count(s.dropped), "", if s.dropped == 0 { brand::INK } else { brand::WARN }),
+            ("SUBMIT", format!("{:.1}", s.c[0] / 1e3), "MS", brand::INK),
+            ("GPU WAIT", format!("{:.1}", s.c[3] / 1e3), "MS", brand::INK),
         ];
-        let tw = (self.wide - 18) / tiles.len() as i32;
+        let cw = 732.0 / tiles.len() as f32;
         for (i, (label, value, unit, col)) in tiles.iter().enumerate() {
-            let x = 9 + i as i32 * tw;
+            let cx = 14.0 + i as f32 * cw;
+            let tx = if i == 0 { cx } else { cx + 8.0 };
             if i > 0 {
-                self.fill_rect(x - 5, 57, x - 4, 77, COL_RULE);
+                self.fill(cx, 168.0, cx + 1.0, 226.0, brand::RULE);
             }
-            self.tile(x, 56, tw - 8, label, value, unit, *col);
+            self.text(13.0, Medium, tx, 180.0, cw - 10.0, label, brand::DIM, 0.07);
+            self.value_unit(26.0, 14.0, tx, 210.0, cw - 10.0, value, unit, *col);
         }
 
-        // ── What is shown and how ──
-        let [ow, oh] = s.output_size;
-        let [rw, rh] = s.render_size;
-        let right = self.wide - 9;
-        let keys = "F1 settings   F3 hide";
-        let keys_w = 5 * keys.len() as i32 + 8;
-        let room = right - keys_w - 10;
-        let mut x = 9;
-        let small = self.font_small;
-        x = self.pair_in(small, x, 86, room, "render", &format!("{rw}x{rh}"), COL_DIM);
-        x = self.pair_in(small, x, 86, room, "output", &format!("{ow}x{oh}"), COL_DIM);
+        // What is shown and how.
+        self.fill(14.0, 237.0, 746.0, 238.0, brand::RULE);
+        let ([rw_, rh], [ow, oh]) = (s.render_size, s.output_size);
+        let mut x = 14.0;
+        let mut pair = |label: &str, value: &str, col: COLORREF| {
+            if x > 700.0 {
+                return;
+            }
+            let lw = self.text(16.0, Medium, x, 258.0, 746.0 - x, label, brand::DIM, 0.03);
+            let vw = self.text(16.0, Semi, x + lw + 6.0, 258.0, 746.0 - x - lw - 6.0, value, col, 0.03);
+            x += lw + 6.0 + vw + 22.0;
+        };
+        pair("RENDER", &format!("{rw_}x{rh}"), brand::INK);
+        pair("OUTPUT", &format!("{ow}x{oh}"), brand::INK);
         if s.render_size != s.output_size {
-            x = self.pair_in(small, x, 86, room, "upscaler", s.upscaler.name, COL_DIM);
+            pair("UPSCALER", &s.upscaler_name, brand::INK);
         }
-        let fg = crate::framegen::hud_tag().trim_start_matches("FG:").to_ascii_lowercase();
-        let _ = self.pair_in(small, x, 86, room, "frame gen", &fg, COL_DIM);
-        self.caps(right - keys_w, 87, keys_w, keys, COL_FAINT);
+        pair("FRAME GEN", fg_text, fg_col);
+        self.finish();
     }
 
-    /// What a first run is doing and what happens next.
+    /// What a first run is doing, in the loading screen's panel: 560 x 150.
     fn paint_notice(&self, known: usize, idle: u64) {
-        let wide = NOTICE_SIZE.0 as i32;
-        self.fill_px(
-            RECT {
-                left: 0,
-                top: 0,
-                right: self.w as i32,
-                bottom: self.h as i32,
-            },
-            COL_BG,
-        );
-        self.fill_rect(0, 0, wide, 2, COL_AMBER);
-        let room = wide - 18;
-        let title = "First run: learning the game's pipelines";
-        self.text(self.font_bold, 9, 6, room, title, COL_AMBER);
+        use brand::Weight::*;
+        self.clear();
+        let (x, right) = (20.0, 540.0);
+        self.text(20.0, Semi, x, 30.0, 500.0, "LEARNING SHADERS", brand::WARN, 0.06);
+        self.text(18.0, Regular, x, 62.0, 500.0, "FIRST LAUNCH ONLY, KEEP THE GAME OPEN", brand::INK, 0.0);
+        self.text(18.0, Regular, x, 88.0, 500.0, "RESTARTS BY ITSELF", brand::INK, 0.0);
+        self.text(15.0, Medium, x, 117.0, 300.0, &format!("{} FOUND", count_commas(known as u64)), brand::SOFT, 0.05);
         let quiet = crate::pipeline::known::FIRST_RUN_QUIET.as_secs();
-        let mut now = format!("{} found.", count(known as u64));
-        // Once new ones stop for a moment: the time left.
-        if idle >= 5
-            && crate::pipeline::known::first_run_over(
-                known,
-                crate::pipeline::known::FIRST_RUN_QUIET,
-            )
-        {
-            now += &format!(" Restarting in {} s.", quiet.saturating_sub(idle));
+        // Once new ones stop for a moment: the countdown to the restart.
+        if idle >= 5 && crate::pipeline::known::first_run_over(known, crate::pipeline::known::FIRST_RUN_QUIET) {
+            let left = quiet.saturating_sub(idle);
+            self.text_right(15.0, Medium, right, 117.0, &format!("RESTART IN {left} S"), brand::SOFT, 0.05);
+            self.fill(x, 131.0, right, 136.0, brand::BAR_TRACK);
+            let frac = idle.min(quiet) as f32 / quiet.max(1) as f32;
+            let (x0, x1) = (self.s(x), self.s(right));
+            brand::sunset_bar(self.dc, x0, self.s(131.0), x0 + ((x1 - x0) as f32 * frac) as i32, self.s(136.0), x1 - x0);
         }
-        self.text(self.font_reg, 9, 21, room, &now, COL_CYAN);
-        for (i, line) in [
-            "Do not press anything or close the game.",
-            "It restarts by itself, prepares them (several",
-            "minutes) and opens again, ready to play.",
-        ]
-        .iter()
-        .enumerate()
-        {
-            self.text(self.font_reg, 9, 35 + 14 * i as i32, room, line, COL_TEXT);
-        }
+        self.finish();
     }
 
     /// The settings menu: a row for each setting (scrolling past
     /// `MENU_ROWS`), the selected one marked and described below, and how
     /// to use it in the footer.
     fn paint_menu(&self, m: &menu::Menu, saved: bool) {
-        let wide = MENU_WIDE as i32;
-        self.fill_px(
-            RECT {
-                left: 0,
-                top: 0,
-                right: self.w as i32,
-                bottom: self.h as i32,
-            },
-            COL_BG,
-        );
-        self.text(self.font_head, 9, 6, 300, "Settings", COL_TEXT);
+        use brand::Weight::*;
+        self.clear();
+        let wide = MENU_WIDE as f32;
+        let row = MENU_ROW as f32;
+        self.text(22.0, Semi, 16.0, 22.0, 400.0, "SETTINGS", brand::WARN, 0.06);
         let lines = m.lines();
         let at = lines
             .iter()
@@ -1397,55 +1252,52 @@ impl GdiSurface {
             .unwrap_or(0);
         let shown = lines.len().min(MENU_ROWS);
         let first = at.saturating_sub(shown - 1).min(lines.len() - shown);
-        let count = format!("{}/{}", m.selected + 1, m.rows());
-        self.text(self.font_reg, wide - 80, 8, 70, &count, COL_DIM);
-        let mut y = MENU_HEAD as i32;
+        let count = format!("{} / {}", m.selected + 1, m.rows());
+        self.text_right(15.0, Medium, wide - 16.0, 22.0, &count, brand::FAINT, 0.05);
+        let (label_x, value_x) = (30.0, 430.0);
+        let mut y = MENU_HEAD as f32;
         for line in &lines[first..first + shown] {
+            let mid = y + row / 2.0;
             let i = match *line {
                 menu::Line::Row(i) => i,
                 menu::Line::Header(name) => {
-                    self.text(self.font_bold, 9, y, wide - 18, name, COL_CYAN);
-                    y += MENU_ROW as i32;
+                    self.text(14.0, Semi, 16.0, mid, wide - 32.0, &name.to_uppercase(), brand::FG, 0.08);
+                    y += row;
                     continue;
                 }
                 menu::Line::Blank => {
-                    y += MENU_ROW as i32;
+                    y += row;
                     continue;
                 }
             };
             let chosen = i == m.selected;
+            if chosen {
+                self.fill(6.0, y, wide - 6.0, y + row, brand::TRACK);
+                self.fill(6.0, y, 10.0, y + row, brand::FG);
+            }
             if let Some(action) = m.action_at(i) {
-                if chosen {
-                    self.fill_rect(3, y - 1, wide - 3, y + 14, COL_TRACK);
-                    self.text(self.font_bold, 6, y, 10, ">", COL_CYAN);
-                }
-                let col = if chosen { COL_AMBER } else { COL_DIM };
-                self.text(self.font_bold, 18, y, 290, action.label(), col);
+                let col = if chosen { brand::INK } else { brand::DIM };
+                self.text(16.0, Semi, label_x, mid, value_x - label_x - 10.0, action.label(), col, 0.02);
                 if let Some(value) = m.action_value(action) {
-                    let value = format!("< {value} >");
-                    let col = if chosen { COL_CYAN } else { COL_GREEN };
-                    self.text(self.font_reg, 320, y, 330, &value, col);
+                    let col = if chosen { brand::REAL } else { brand::INK };
+                    self.text(16.0, Medium, value_x, mid, wide - value_x - 16.0, &format!("< {value} >"), col, 0.02);
                 }
-                y += MENU_ROW as i32;
+                y += row;
                 continue;
             }
             let (val, default) = m.effective(i);
             let (val, col) = match (val.is_empty(), default) {
-                _ if m.attention_for(i).is_some() => ("! needs attention".to_owned(), COL_RED),
-                (true, _) => ("not set".to_owned(), COL_DIM),
-                (false, true) => (format!("{val} (default)"), COL_DIM),
-                (false, false) => (val.to_owned(), if chosen { COL_CYAN } else { COL_GREEN }),
+                _ if m.attention_for(i).is_some() => ("! needs attention".to_owned(), brand::BAD),
+                (true, _) => ("not set".to_owned(), brand::FAINT),
+                (false, true) => (format!("{val} (default)"), brand::DIM),
+                (false, false) => (val.to_owned(), if chosen { brand::REAL } else { brand::INK }),
             };
-            if chosen {
-                self.fill_rect(3, y - 1, wide - 3, y + 14, COL_TRACK);
-                self.text(self.font_bold, 6, y, 10, ">", COL_CYAN);
-            }
-            let label = if chosen { COL_TEXT } else { COL_DIM };
-            self.text(self.font_reg, 18, y, 290, &m.settings[i].label, label);
-            self.text(self.font_reg, 320, y, 330, &val, col);
-            y += MENU_ROW as i32;
+            let label = if chosen { brand::INK } else { brand::DIM };
+            self.text(16.0, Regular, label_x, mid, value_x - label_x - 10.0, &m.settings[i].label, label, 0.02);
+            self.text(16.0, Medium, value_x, mid, wide - value_x - 16.0, &val, col, 0.02);
+            y += row;
         }
-        self.fill_rect(9, y + 3, wide - 9, y + 4, COL_RULE);
+        self.fill(16.0, y + 5.0, wide - 16.0, y + 6.0, brand::RULE);
         let help = match (m.settings.get(m.selected), m.action()) {
             (Some(_), _) if m.attention_for(m.selected).is_some() => {
                 m.attention_for(m.selected).unwrap_or_default()
@@ -1454,36 +1306,22 @@ impl GdiSurface {
             (None, Some(a)) => a.help(),
             _ => "",
         };
-        // Three lines of description, in characters of six units.
-        let width = (wide - 18) as usize / 6 - 2;
+        // Three lines of description, wrapped by characters of about 8 px.
+        let width = ((wide - 32.0) / 8.0) as usize;
         for (i, line) in menu::wrap(help, width, 3).iter().enumerate() {
-            self.text(
-                self.font_reg,
-                9,
-                y + 8 + 14 * i as i32,
-                wide - 18,
-                line,
-                COL_TEXT,
-            );
+            self.text(16.0, Regular, 16.0, y + 24.0 + 22.0 * i as f32, wide - 32.0, line, brand::INK, 0.0);
         }
         if let Some(s) = m.settings.get(m.selected) {
-            let note = format!("Changes the setting: {}", s.name);
-            self.text(self.font_reg, 9, y + 52, wide - 18, &note, COL_GREEN);
+            self.text(14.0, Medium, 16.0, y + 92.0, wide - 32.0, &s.name, brand::FG, 0.04);
         }
         let footer = if saved {
-            "Up/Down select  Left/Right change  Del reset  Enter apply  F10 save and restart  F1 close"
+            "UP/DOWN SELECT   LEFT/RIGHT CHANGE   DEL RESET   ENTER APPLY   F10 SAVE AND RESTART   F1 CLOSE"
         } else {
-            "VICTORY_MENU_FILE is not set: changes are not saved"
+            "VICTORY_MENU_FILE NOT SET: CHANGES ARE NOT SAVED"
         };
-        self.text(self.font_reg, 9, y + 68, wide - 18, footer, COL_DIM);
-        self.text(
-            self.font_reg,
-            9,
-            y + 82,
-            wide - 18,
-            "Changes are saved at once; they apply when the game restarts.",
-            COL_AMBER,
-        );
+        self.text(13.0, Medium, 16.0, y + 116.0, wide - 32.0, footer, brand::FAINT, 0.05);
+        self.text(13.0, Medium, 16.0, y + 136.0, wide - 32.0, "SAVED AT ONCE, APPLIES AT NEXT START", brand::WARN, 0.05);
+        self.finish();
     }
 
     fn copy_to_upload(&self, dst: *mut u8, pitch: usize) {
@@ -1760,9 +1598,9 @@ fn blit(
         cmd.SetGraphicsRootSignature(&gpu.root);
         cmd.SetPipelineState(&gpu.pso);
         let dims = [
-            draw_w as f32,
-            draw_h as f32,
-            gpu.gdi.ten_chars as f32 / 60.0,
+            draw_w as f32 / gpu.w as f32,
+            draw_h as f32 / gpu.h as f32,
+            0.0,
         ];
         cmd.SetGraphicsRoot32BitConstants(0, 3, dims.as_ptr().cast(), 0);
         cmd.SetGraphicsRootDescriptorTable(1, gpu.srv_heap.GetGPUDescriptorHandleForHeapStart());
@@ -1950,6 +1788,16 @@ impl Panel {
         }
 
         let upscaler = upscaler();
+        // The sizes the host upscaler was last given (VICTORY_FFX_SCALE moves
+        // them), else what the loader's switches say.
+        let (render_size, upscaler_name) = match crate::external::upscaled() {
+            Some((render, _)) => (
+                render,
+                crate::external::upscaler_version()
+                    .map_or_else(|| upscaler.name.to_owned(), |v| format!("FSR {v}")),
+            ),
+            None => (upscaler.render_size(self.output_size), upscaler.name.to_owned()),
+        };
 
         let bars_start = self.frame_times_ms.len().saturating_sub(GRAPH_BARS);
         let bars_ms: Vec<f32> = self
@@ -1966,8 +1814,8 @@ impl Panel {
             worst_ms: self.worst.max(ms),
             hitches_10s: self.hitches.len(),
             output_size: self.output_size,
-            render_size: upscaler.render_size(self.output_size),
-            upscaler,
+            render_size,
+            upscaler_name,
             sys_cpu_pct: self.cpu.sys_pct,
             c,
             dropped: crate::draw::dropped_now(),
@@ -2001,7 +1849,7 @@ impl Panel {
         self.draw_notice(host, list, back, size, format);
     }
 
-    /// A box at the bottom left saying what a first run is doing, not over the
+    /// A box at the bottom right saying what a first run is doing, not over the
     /// menu; ends the run once it has learned the pipelines.
     fn draw_notice(
         &mut self,
@@ -2044,7 +1892,7 @@ impl Panel {
         let margin = (MARGIN * base_advance(height) + 3) / 6;
         let draw_w = gpu.w.min(width);
         let draw_h = gpu.h.min(height);
-        let x = margin.min(width.saturating_sub(draw_w) as i32);
+        let x = (width.saturating_sub(draw_w) as i32 - margin).max(0);
         let y = (height.saturating_sub(draw_h) as i32 - margin).max(0);
         blit(gpu, host, list, back, (x, y), (draw_w, draw_h));
     }
@@ -2118,7 +1966,11 @@ impl Panel {
         // The edge gap follows the resolution only, so it stays the same in
         // every corner and at every F3 +/- size.
         let margin = (MARGIN * base_advance(height) + 3) / 6;
-        let draw_w = gpu.w.min(width.saturating_sub(margin as u32 * 2).max(1));
+        let draw_w = gpu
+            .gdi
+            .used_w
+            .get()
+            .min(width.saturating_sub(margin as u32 * 2).max(1));
         let draw_h = gpu.h.min(height.saturating_sub(margin as u32 * 2).max(1));
         let corner = CORNER.load(Ordering::Relaxed);
         let place = |size: u32, room: u32, far: bool| {
@@ -2175,17 +2027,7 @@ mod tests {
             hitches_10s: if stress { 120 } else { 2 },
             output_size: if stress { [3840, 2160] } else { [1920, 1080] },
             render_size: if stress { [1920, 1080] } else { [1280, 720] },
-            upscaler: if stress {
-                &Upscaler {
-                    scale: 0.5,
-                    name: "FSR 4 Performance",
-                }
-            } else {
-                &Upscaler {
-                    scale: 2.0 / 3.0,
-                    name: "FSR 3",
-                }
-            },
+            upscaler_name: if stress { "FSR 4 Performance" } else { "FSR 3.1" }.to_owned(),
             sys_cpu_pct: if stress { 99.0 } else { 80.0 },
             c,
             dropped: if stress { 1834 } else { 0 },
@@ -2239,6 +2081,11 @@ mod tests {
                 ] {
                     for stress in [false, true] {
                         let surf = GdiSurface::new(wide, tall, advance).unwrap();
+                        if mode == MODE_FULL && !stress {
+                            let notice = GdiSurface::new(NOTICE_SIZE.0, NOTICE_SIZE.1, advance).unwrap();
+                            notice.paint_notice(104_230, 40);
+                            write_bmp(&dir.join(format!("{name}-{step:+}-notice.bmp")), &notice);
+                        }
                         surf.paint(&sample(stress), mode);
                         let tag = if stress { "stress" } else { "shot" };
                         write_bmp(
