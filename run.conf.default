@@ -11,9 +11,9 @@
 
 # group: Graphics
 
-# Settings preset: potato, low, medium, high or ultra. Rows below override it;
+# Settings preset: potato, low, medium, high, ultra, or lowrider (RX 580). Rows below override it;
 # changing the preset resets the preset's rows. See presets/<preset>.conf.
-# choices: potato|low|medium|high|ultra
+# choices: potato|low|medium|high|ultra|lowrider
 # label: Quality preset
 VICTORY_PRESET=
 

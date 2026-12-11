@@ -11,7 +11,7 @@ choices or the accepted range.
 |---|---|---|---|
 | `VICTORY_PANEL` | `full` | full, compact, fps, off | Performance panel: everything, graph and summary line, frame rate only, or off. `F3` hides it; `Shift+F3` steps through modes |
 | `VICTORY_LOG` | `info` | info, warn, error, off | Log level (stderr and run log). Also accepts a filter such as `victory_gpu=warn,info` |
-| `VICTORY_PRESET` | unset | potato, low, medium, high, ultra | Preset base (see [Presets](../README.md#presets)) |
+| `VICTORY_PRESET` | unset | potato, low, medium, high, ultra, lowrider | Preset base (see [Presets](UPSTREAM-README.md#presets)) |
 | `CONSOLE` | `series-x` | series-x, series-s | Console profile |
 | `VICTORY_OUTPUT` | `2560x1440` | 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160 | Output size. With FSR 4, 3840x2160 unless set. Series S: 1920x1080 unless set; larger sizes stop the title while it starts ([#66](https://github.com/lobomfz/VIctory-xmem/issues/66)) |
 | `VICTORY_FULLSCREEN` | unset | 0, 1 | `1`: borderless fullscreen |
@@ -82,7 +82,7 @@ The audio coprocessor's convolutions (reverbs) are not computed. A convolution w
 | `VICTORY_RAM_GUARD_STALL` | `40` | 0, 20, 30, 40, 50 | With the guard on: RAM-pressure `full` percentage over 10 s that stops the run; 0 turns this off |
 | `KEEP_FREE` | `8192` | 2048, 4096, 8192, 12288 | MiB of RAM left to the system. 2048 by default on hosts with 18 GiB or less |
 | `VICTORY_ARENA_KEEP` | unset | MB | Up to that many MB of pages the title decommits stay committed, without a decommit and a fresh commit later (bandaid `LARP_ARENA_KEEP`). An access to memory the title gave back then reads the last owner's bytes instead of faulting, as on the console |
-| `VICTORY_TILE_HEAP_MB` | unset | 3977, 4500, 5000, 5500 | Series X streaming heap in MiB (the title's own is 6236). 3977 is Series S's size: much less pinned RAM, for PCs with 16 GB. Series X may stream more and count on the larger heap, so it can show late or blurry textures or other issues. See [16 GB of RAM](../README.md#16-gb-of-ram) |
+| `VICTORY_TILE_HEAP_MB` | unset | 3977, 4500, 5000, 5500 | Series X streaming heap in MiB (the title's own is 6236). 3977 is Series S's size: much less pinned RAM, for PCs with 16 GB. Series X may stream more and count on the larger heap, so it can show late or blurry textures or other issues. See [16 GB of RAM](UPSTREAM-README.md#16-gb-of-ram) |
 | `VICTORY_GAME_STEP_MS` | unset | 100, 125, 200 | The title's longest simulation step in ms (its own: 67). Below 15 fps the title moves the world at most 67 ms a frame, so at 7 fps it runs at half speed; 125 keeps real speed down to 8 fps. Ported from the RX 580 fork's mod menu (GPL-3.0-or-later); game_scarlett_master.exe 1.0.2.1 only, checked before writing |
 | `VICTORY_STREAM_BUDGET_MB` | unset | 2000, 2500, 3000, 3500 | The title's budget for streamed textures and geometry in MiB, in place of the one it sets for the console (3977 on Series S, 6236 on Series X). Lower only; its ten category budgets follow in the same ratio and the title drops texture levels to fit. For 8 GB cards: less of the card taken by streamed textures, blurrier ones. The heap keeps its size (see `VICTORY_TILE_HEAP_MB`). Ported from larp (GPL-3.0-or-later); game_scarlett_master.exe 1.0.2.1 only |
 | `VICTORY_MESH_PRECISE` | on | 0, 1 | On hosts without mesh shaders (RX 580 and other GFX8 cards): emulated mesh draws wait only for what they need through enhanced barriers (compute for the vertex shading before, the draw for the compute), never for pixel work, and take their draw arguments from a 4 MiB ring of slots reset by a small kernel. `0` restores the legacy transitions, which drain the card twice for each emulated draw |
@@ -185,7 +185,7 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_HAPTICS_LOG=1` | Logs haptic levels |
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
 | `VICTORY_METER_OCCLUDED=1` | The frame meter also counts frames the swap chain did not show because the window is covered, for timing runs behind other windows. Off by default |
-| `VICTORY_BENCH_ROUTE` | `downtown`, or the experimental `drive`: a route for benchmark runs; see [Benchmark routes](../README.md#benchmark-routes). Off without it |
+| `VICTORY_BENCH_ROUTE` | `downtown`, or the experimental `drive`: a route for benchmark runs; see [Benchmark routes](UPSTREAM-README.md#benchmark-routes). Off without it |
 | `VICTORY_BENCH_GROUND_WAIT_S=<s>` | How long a benchmark route waits for the ground at its start to load before it stops (60 by default). Slow cards on low presets can need several minutes |
 | `VICTORY_WATER_SYNC=<n>` | 1 to 3: at the title's present of frame F, wait (at most 250 ms) until the ocean's height and displacement maps of frame F-n have been copied back into title memory, so the title's CPU (boats) never samples wave heights older than it expects. Off by default; the "water read-backs landed so far" log line gives the landing lag in frames |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |

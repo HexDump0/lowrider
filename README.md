@@ -1,323 +1,174 @@
-# VIctory xmem
+<p align="center"><img src="docs/art/lowrider/png/banner.png" alt="Lowrider, RX 580 build" width="100%"></p>
 
-[VIctory](https://github.com/Marvisak/VIctory) on Linux with an AMD card.
-A patched RADV maps the title's memory straight into the GPU, the way the
-console shares it, so nothing is copied back and forth every frame.
+# Lowrider
 
-This repository contains source code only. Use only a lawfully obtained copy of
-the game; the project does not help obtain it and does not support unlawfully
-obtained copies.
+Lowrider runs your own copy of the Xbox Series title on Linux with an **AMD Radeon RX 580**,
+a 2017 card with 8 GB that has no mesh shaders and no ray tracing. It is a fork of
+[VIctory-xmem](https://github.com/lobomfz/VIctory-xmem), tuned and partly rewritten for that card.
 
-**Status:** VIctory xmem is maintained. A rewrite is being developed in a
-separate private repository.
+On an RX 580 with an i3-12100F and 16 GB of RAM, it shows a 1920x1080 picture rendered at
+1280x720. It runs at **about 8 real frames a second**, or about 16 with frame generation. It
+started at 5.7 fps at 720p. It is playable for long sessions, but it is not smooth. Read the
+known issues first.
 
-## Quick start
+> [!IMPORTANT]
+> No game files are included, and none ever will be. You need your own, legally obtained copy of
+> the game. This project is not affiliated with or endorsed by the game's developer or
+> publisher.
 
-```sh
-./setup.sh
-./run.sh shaders
-./run.sh play
-```
+> [!NOTE]
+> **Built with a lot of AI help.** Most of the code in this fork, the research behind it and
+> this README were written with Claude, an AI model by Anthropic. I directed the work, tested every
+> change on my own RX 580 and played the result. AI-written code can be wrong in ways that are hard
+> to spot, so treat this as experimental software.
 
-- The first run asks for your game folder and writes `run.conf`. You can instead
-  set `GAME=/path/to/your/dump` in it.
-- The first `play` opens the game once to learn its pipelines: it presses
-  Enter by itself, closes, prepares them all and opens again. Leave it alone
-  until then: several minutes and roughly 8 GiB of cache (empirical). If
-  interrupted, run `play` again to resume.
-- With `VICTORY_WARM=0`, the game opens at once and builds pipelines at first
-  use: missing geometry and stutter at first, improving as the cache fills.
+## Known issues
+
+Read this before you install.
+
+| Issue | What you see | Why, and what helps |
+|---|---|---|
+| **Floating, bouncing boats** | Boats moored in the bay near the start bounce, flip or fly. | The game simulates physics in steps of up to 100 ms here (`VICTORY_GAME_STEP_MS=100`), and boat buoyancy overshoots at that size. At 67 ms the boats are calm, but the whole game then runs in slow motion. Splitting the physics into smaller steps fixed the boats but broke walking, so it is off. Not fixed yet. |
+| **Black flashes on the player** | The player's shirt or skin shows black triangles for a frame or two when turning. | Rare, and rarer since `VICTORY_SETTINGS_PIN=1` forced the game's ray-traced shadows off. The cause is not confirmed. |
+| **Low frame rate** | About 8 real fps; busy streets go lower. | The card is the limit. Mesh shaders have to be emulated (about 40% of the card's time), and Polaris runs the game's compute shaders slowly. Lowering detail further gains almost nothing (level of detail 0.35 vs 1.0: 8.33 vs 8.19 fps). |
+| **Frame generation smear** | Smearing around fast-moving cars and at screen edges while driving. | FSR 3.1 frame generation has little to work with at 8 fps. `VICTORY_FG_MOTION_GUARD` stops generating frames during fast camera turns. Turn frame generation off with `VICTORY_FIDELITYFX_FRAMEGEN=0`. |
+| **Slight visual bugs** | Dithered foliage and some blotchy distant buildings; textures take a few seconds to sharpen. | The 720p render and the memory budget for an 8 GB card. |
+| **Long first start** | 50 to 80 minutes of shader building before the first play. | Once only, while the loading screen is up. See [First start](#first-start). |
+| **Memory** | With 16 GB, the game can be stopped when RAM runs out. | Close the browser and other large programs before playing. Save often. |
+| **Render scale crash** | `VICTORY_FFX_SCALE=0.5` crashes. | Use 0.55 or more, or leave it unset (2/3). |
 
 ## Requirements
 
-Linux and an AMD GPU. `setup.sh` names missing tools and Mesas dependencies.
-The full tool and `pkg-config` lists are in [docs/BUILD.md](docs/BUILD.md).
-
-`wine` is required when Proton is not used. Proton is auto-detected unless
-`USE_SYSTEM_WINE=1`; `PROTON=` overrides the detection.
-
-## Build and update
-
-`setup.sh` fetches and builds Mesa, vkd3d-proton, a patched Wine server (unless
-Proton is used), the Windows SDK and VIctory itself. `./setup.sh fsr4` is the
-optional FSR 4 step. `build.sh` builds the Windows target; `update.sh` merges
-the latest `origin/main` and rebuilds. Before merging, it backs up the title's
-saves and settings to `saves-backup/` in this checkout, keeping the newest 10
-per data directory.
-
-See [docs/BUILD.md](docs/BUILD.md) for versions, required packages and the
-single-step rebuild commands.
-
-## Running
-
-| Command | Effect |
+| | |
 |---|---|
-| `./run.sh shaders` | Translates every shader in `shaders.rpf` into the shader cache |
-| `./run.sh warm` | Prepares pipelines |
-| `./run.sh play` | Runs the game, preparing pipelines first unless `VICTORY_WARM=0` |
+| **Graphics card** | AMD Radeon RX 580 8 GB, the only card tested. Other 8 GB Polaris cards (RX 470, 480, 570, 590) use the same chip family and should behave the same, but are untested. 4 GB cards do not have enough memory. |
+| **CPU** | Tested on an Intel Core i3-12100F (4 cores, 8 threads). |
+| **RAM** | 16 GB works, but it is tight. See [16 GB of RAM](docs/UPSTREAM-README.md#16-gb-of-ram). |
+| **System** | Linux with the `amdgpu` kernel driver, tested on Arch Linux. Proton (tested with Proton Experimental) or Wine. |
+| **Disk** | An SSD. The pipeline cache alone is about 8 GB; with the build tools and the patched Mesa, plan for roughly 30 GB. |
+| **Game** | Your own Xbox Series copy of the game: the folder with `game_scarlett_master.exe` in it. Tested with build 1.0.2.1. |
 
-The launcher warns when GPU-accessible memory (GTT) is below 10240 MiB.
-`KEEP_FREE` leaves 8192 MiB of RAM to the system by default, or 2048 MiB on
-hosts with 18 GiB or less. Below 12288 MiB available for the game, it may swap
-and stutter. A `systemd-inhibit sleep:idle` lock is held while the game runs.
+**Windows is not supported, and this fork cannot simply be ported to it.** The game's memory is
+mapped into the GPU by a patched Linux GPU driver (`patches/mesa.patch`) and a patched Wine
+(`patches/wine.patch`). Windows has no equivalent of either. If you are on Windows with an
+RX 580, look at [Old Wolf](https://github.com/bymsec/victory-rx580), a Windows launcher for the
+same card. It needs 32 GB of RAM.
 
-### 16 GB of RAM
-
-The title allocates a fixed amount of memory at start: about 12 GB on Series X
-and 7.8 GB on Series S, the same on every preset. Here it is pinned RAM unless
-it is paged to the card, so presets lower detail and card memory but not this.
-It fits in 16 GB, but tightly:
-
-- Raise the GPU's memory limit: `amdgpu.gttsize=11264 ttm.pages_limit=3145728`
-  on the kernel command line (the launcher warns below 10240 MiB).
-- Close what you can. Browsers and launchers come out of the same RAM.
-- **Series S is the more stable choice**: it fits with room to spare. It uses
-  the title's own upscaler and 1920x1080 output by default. Larger outputs stop
-  it while it starts, and render scales above 2/3 once gameplay starts.
-- **Series X needs `VICTORY_TILE_HEAP_MB=3977`.** Its streaming heap is
-  6236 MiB against Series S's 3977 MiB, and the title fills it once the world
-  loads. With Series S's size Series X fits, but it is still tighter and slower
-  than Series S, and it may stream more than the smaller heap holds. It is the
-  only profile with FSR 4 output and frame generation.
-- Frame generation and ray tracing add to memory use: turn them off first when
-  it is too tight.
-
-### SteamOS game mode
-
-Launching from a Steam library shortcut in game mode needs Steam's Vulkan and
-overlay environment cleaned out, and the display left as Steam passes it, or the
-swap chain never builds — the window stays black with audio playing. Steps and an
-example wrapper: [docs/STEAMOS.md](docs/STEAMOS.md).
-
-## Configuration
-
-Put settings in `run.conf`, or after the mode:
+## Install
 
 ```sh
-./run.sh play VICTORY_PRESET=medium
+git clone https://github.com/HexDump0/lowrider.git
+cd lowrider
+./setup.sh                                # builds the patched Mesa, vkd3d-proton and Lowrider (takes a while)
+./run.sh shaders                          # asks for your game folder, translates its shaders
+echo "VICTORY_PRESET=lowrider" >> run.conf
+./run.sh play
 ```
 
-> **`VICTORY_*` variables set before `./run.sh` are cleared.** Put them after the
-> mode instead.
+- `setup.sh` lists any missing tools and packages. The full list is in [docs/BUILD.md](docs/BUILD.md).
+- Proton is found automatically. `PROTON=/path/to/proton` picks a different one;
+  `USE_SYSTEM_WINE=1` uses your system Wine instead.
+- On 16 GB of RAM, let the GPU use more system memory by adding
+  `amdgpu.gttsize=11264 ttm.pages_limit=3145728` to the kernel command line, then reboot.
 
-Precedence, from lowest to highest:
+### First start
 
-1. Preset files
-2. `run.conf`
-3. `NAME=value` arguments after the mode
+The first `./run.sh play` takes a long time, once:
 
-`F1` opens the in-game menu. It is on by default; `VICTORY_MENU=0` disables it.
-In it, `F10` saves and restarts the game.
-The menu edits `run.conf` directly, keeps comments and unknown lines, and saves
-at once. Changes apply at the next start, except `VICTORY_PANEL`, which applies
-immediately. Choosing a preset writes its name and clears explicit overrides
-for the settings it owns; preset values are not copied into the file. An
-existing `local/menu.conf` is migrated once, with a backup at
-`local/run.conf.before-menu`.
+1. **Learning** (in game, a few minutes). The game opens and records which shader pipelines it
+   uses. A box at the bottom right counts them. Leave the game alone: it presses Enter by itself
+   and closes when it is done.
+2. **Building** (50 to 80 minutes). A Lowrider loading screen shows the count and time left
+   while every pipeline is built for your card. If you close it or it stops, the next start
+   picks up where it left off. More parallel jobs can finish sooner if you have the RAM:
+   `./run.sh play VICTORY_WARM_JOBS=6`.
+3. **Playing.** The game opens again, ready to play.
 
-> Settings without an explicit choices list only cycle `0|1` in the menu,
-> including numeric ones. Edit `run.conf` for other values.
+After a Lowrider update that changes the shader translator, the building step runs again.
 
-### Common settings
+### Playing
 
-| Setting | Default | Effect |
+| Key | |
+|---|---|
+| `F3` | Hide or show the overlay |
+| `Shift+F3` | Overlay mode: full, compact, fps only |
+| `F3` + arrows | Move the overlay to another corner |
+| `F1` | Settings menu (changes apply at the next start; `F10` saves and restarts) |
+
+A controller works. For keyboard and mouse, set `VICTORY_KBM_PC=1`.
+The layout is in [docs/CONTROLS.md](docs/CONTROLS.md).
+
+The full overlay shows two big numbers. Yellow is the real frame rate the card renders. Cream
+is the rate shown, which includes generated frames.
+
+## The lowrider preset
+
+[`presets/lowrider.conf`](presets/lowrider.conf) is the setup played on the RX 580.
+It sets the Series S profile, low detail, a 1280x720 render shown at 1920x1080 with FSR 3.1,
+FSR 3.1 frame generation, memory limits for an 8 GB card, and these changes for the card:
+
+| Setting | What it does | Measured on the RX 580 |
 |---|---|---|
-| `CONSOLE` | `series-x` | `series-x` or `series-s` |
-| `VICTORY_PRESET` | unset | `potato`, `low`, `medium`, `high`, `ultra` |
-| `VICTORY_OUTPUT` | `2560x1440` | Output size; with FSR 4, 3840x2160 unless set; Series S: 1920x1080 unless set, and no larger ([#66](https://github.com/lobomfz/VIctory-xmem/issues/66)) |
-| `VICTORY_FULLSCREEN` | unset | `1`: borderless fullscreen |
-| `VICTORY_FRAME_INTERVAL_MS` | unset | 16.667 is 60 fps, 33.333 is 30 fps, 0 is no wait |
-| `VICTORY_FSR_4K` | unset | FSR 4 (or FSR 3.1 fallback on RDNA 2/3) to the output size; requires `CONSOLE=series-x` and `./setup.sh fsr4` |
-| `VICTORY_FIDELITYFX_FRAMEGEN` | unset | AMD frame generation over FSR 4 (or FSR 3.1 fallback on RDNA 2/3); `4`: experimental ML frame generation (FSR FG 4.x from the driver, direct path only; RDNA 4, run `./setup.sh win11` once for a Windows 11 prefix, and an amdxc64.dll shim with MLFG support from GE-Proton 11, Proton-EM 10.0-33+ or proton-cachyos (`./setup.sh fsr4` picks it); without it, falls back to the built-in 3.x generator on the direct path, never the proxy) |
-| `VICTORY_BVH_BUILDER` | `1` | `0`: no ray tracing |
-| `VICTORY_BENCH_ROUTE` | unset | `downtown`, or the experimental `drive`; see [Benchmark routes](#benchmark-routes) |
-| `VICTORY_CARD_PULL` | unset | `0`: CPU reads GPU memory; `1`: GPU copies; unset auto |
-| `VICTORY_PANEL` | `full` | `full`, `compact`, `fps`, `off`; `F3` hides, `Shift+F3` steps |
-| `VICTORY_LOG` | `info` | `info`, `warn`, `error`, `off` |
-| `VICTORY_KBM_PC` | unset | `1`: PC-style keyboard and mouse |
-| `VICTORY_DUALSENSE` | unset | `1`: DualSense light bar, triggers and haptics |
-| `VICTORY_DUALSHOCK` | unset | `1`: DualShock 4 light bar only |
-| `VICTORY_WARM` | unset | `0`: no pipeline preparation |
-| `KEEP_FREE` | `8192` | MiB of RAM left to the system; 2048 on hosts with 18 GiB or less |
+| `VICTORY_MESH_VS=1` | Runs the game's mesh shaders as compute + vertex shaders (Polaris has no mesh shaders) | +20% in Old Wolf's tests; here part of a set of changes worth +5 to 15% at 1080p |
+| `VICTORY_MESH_BATCH=8`, `VICTORY_MESH_BATCH_DIRECT=128` | Batches the emulated mesh draws: one barrier per batch instead of per draw | 4.5 to 7.9 fps at the start scene; +24 to 48% in busy scenes |
+| `VICTORY_MESH_PRUNE=1` | Emulated mesh shaders write only what the pixel shader reads | about -9% registers and instructions per shader |
+| `VICTORY_PACK_GROUPS=1` | Runs two of the console's 32-thread groups per 64-wide Polaris wave (clouds, fog) | card time 138 to 125 ms per frame |
+| `VICTORY_GCN_LEGACY=1` | Uses GCN's own legacy multiply for the console's | about -18% instructions in sampled shaders |
+| `VICTORY_WATER_SYNC=2`, `VICTORY_WATER_SYNC_TICK=2` | Boats read water heights two frames back | 7.8 to 8.5 real fps (no more waiting) |
+| `VICTORY_SETTINGS_PIN=1` | Forces motion blur and ray-traced shadows off (the game ignores its settings file here) | Fixes glowing characters and cars |
+| `VICTORY_FG_ASYNC=1` | Frame generation runs on its own compute queue | about +2% |
+| `VKD3D_SWAPCHAIN_LATENCY_FRAMES=2` | Shorter presentation queue | Input lag from about 1 s to normal |
 
-The full reference, including ranges, defaults and diagnostics-only switches, is
-in [docs/SETTINGS.md](docs/SETTINGS.md). `run.conf.default` is the source for
-the menu: its sections, names and descriptions.
+The switches marked (T) in the preset file are part of the pipeline cache. Changing one makes the
+next start rebuild every pipeline. Any setting can be overridden in `run.conf`, or after the mode:
+`./run.sh play VICTORY_FIDELITYFX_FRAMEGEN=0`. Every setting is listed in
+[docs/SETTINGS.md](docs/SETTINGS.md).
 
-## Presets
+## FAQ
 
-Preset files are in `presets/`. Select one with `VICTORY_PRESET` or in the `F1`
-menu. Individual settings override it. Presets do not set the output resolution.
+**Why not FSR 4?**
+FSR 4 needs a much newer card (RDNA 4; even RDNA 2 and 3 fall back to FSR 3.1 upstream).
+Polaris gets FSR 3.1 for both upscaling and frame generation.
 
-| Preset | Intended hardware | Ray tracing | FSR 4 |
-|---|---|---|---|
-| `potato` | 8 GB cards, slow CPUs | off | performance |
-| `low` | 8-12 GB cards | off | performance |
-| `medium` | 12-16 GB cards | off | balanced |
-| `high` | 16 GB cards | off | quality |
-| `ultra` | 16 GB+ cards | on | quality |
+**Can I get more fps by lowering the settings?**
+Barely. Most of the card's time goes to emulating mesh shaders and to the game's compute work,
+not to detail. Draw distance and level of detail changes measured within noise. Effects that
+cost the most are listed in [rx580/skip/README.md](rx580/skip/README.md) and can be switched
+off individually with `VICTORY_SKIP_FILE`, at a visible cost.
 
-Every preset sets `VICTORY_FSR_4K`, which requires `CONSOLE=series-x` and
-`./setup.sh fsr4`. Exact values are in the preset files.
+**Can frame generation go past 2x?**
+Not on Polaris. FSR 3.1 frame generation makes one frame between two real ones.
 
-Measured on a 16 GB AMD GPU, 8-core AMD CPU, 32 GB RAM at 1080p, runs of 3-5
-minutes (empirical):
+**The game's own graphics settings don't change anything.**
+Under this layer the game ignores the advanced graphics settings in its settings file.
+`VICTORY_SETTINGS_PIN=1` sets the important ones directly in the running game.
 
-| Preset | Avg FPS | Median | Min 5 s |
-|---|---:|---:|---:|
-| potato | 45.0 | 45.0 | 15.7 |
-| low | 39.5 | 40.9 | 23.2 |
-| medium | 35.8 | 36.1 | 14.9 |
-| high | 34.8 | 34.8 | 21.2 |
-| ultra | 28.5 | 27.4 | 15.8 |
+**Is it safe for my card?**
+It runs the card at full load for as long as you play, like any demanding game. Temperatures are
+on the overlay. Nothing is overclocked.
 
-The route and sample count varied. "Min 5 s" is the worst 5-second window, not a
-per-frame 1% low.
+## Building and development
 
-## Controls
-
-A controller works, as does the keyboard while the window has focus.
-
-| Keys | Controller |
-|---|---|
-| W/A/S/D, I/J/K/L | Left stick, right stick |
-| Arrows | D-pad |
-| Enter, Backspace, X, Y | A, B, X, Y |
-| Q/E, Z/C | Shoulders, triggers |
-| F/H | Stick clicks |
-| Esc, Tab | Menu, View |
-
-`VICTORY_KBM_PC=1` adds a PC-style keyboard and mouse layout. The full layout,
-mouse-lock keys, DualSense/DualShock details and controller settings are in
-[docs/CONTROLS.md](docs/CONTROLS.md).
-
-## Benchmark
-
-```sh
-./run.sh play VICTORY_BENCH=rt
-./run.sh play VICTORY_BENCH=nort
-```
-
-`rt` runs with ray tracing on, `nort` with it off. `VICTORY_BENCH_MINUTES` sets
-the length: 1 to 240, default 5. The run uses Series X, FSR 4 Quality to
-3840x2160, no frame generation, intro skipped and the full panel.
-The `F1` menu's benchmark rows start the same run. Benchmark runs force
-`VICTORY_FRAME_INTERVAL_MS=0`, so a play cap in `run.conf` or the title's
-settings does not limit the measured frame rate.
-
-Enter (and the first controller's A) is pressed once a second from 5 to 65
-seconds. The game closes after the requested time. For runs of 2 minutes or
-more, stats leave out the first 60 seconds.
-
-`screenshot.png`, `bench_stats.txt` and `bench_results.txt` are saved under
-`local/benchmark/<date>-rt|nort/`. Reported figures are average, slowest and
-quickest whole second, 1% low, peak video memory and working set; no frame-time
-log is made. The game restarts with your settings; a crash also writes results
-and restarts. Uploading to the [PortWatch](https://portwatch-vi.xyz/lab/#report)
-form is manual.
-
-### Benchmark routes
-
-```sh
-./run.sh play VICTORY_BENCH=nort VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown
-./run.sh play VICTORY_BENCH=rt VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=drive
-./run.sh play VICTORY_BENCH_ROUTE=drive    # just watch it, no recording
-```
-
-`VICTORY_BENCH_ROUTE` takes the player along a fixed route, built into
-VIctory (no mods needed). Downtown aims to show runs on different machines the
-same places; drive is an experimental demo. Coordinates are fixed in the code,
-not taken from your save.
-After a 15 second settle, each route waits for the ground at its start to
-stream in (downtown at the corner, drive over the start) and for the car to be
-made; the route clock starts after that setup, so its start is about 15
-seconds plus load time after the player appears. It sets the time to 12:00 with
-the clock paused and the weather to clear (`sunny`, held), allows no wanted
-level (a police chase would make runs differ), and makes the player invincible.
-Use downtown against downtown for comparable figures; the drive route is an
-experimental demo whose path and scenes vary from run to run.
-
-- `downtown`: a noclip flight around a 2400 m square over the city (corner
-  -2600, -1000), at 30 m/s, 40 m above the ground (following it, smoothed),
-  in a Dinka Blista with collision off, the camera sweeping 60 degrees each
-  way every 6 seconds. One lap is about 5 min 20 s; the default 5 minute run
-  stops before the lap ends, so set `VICTORY_BENCH_MINUTES=6` for a full lap.
-- `drive`: **experimental, not comparable.** The player is put at -2556,
-  6948 in a Dinka Blista, and the game's own AI drives to -2405, 6862.5, a
-  vehicle-node point, turns around and comes back, with traffic on. The AI
-  may take a different road each time: in the six-minute gate run, legs took
-  111, 31 and 63 seconds, and another leg had passed 155 seconds when the run
-  ended; the first lap took 142 seconds, and the next was not finished after
-  more than 218 seconds. The earlier -2399, 7172 to -2566, 7202 leg left the
-  road network and drove into trees; the vehicle-node query found no road at
-  either point. A leg not done in 600 seconds stops the route instead of
-  skipping it, but a normal 6-minute run ends well before that, so a stuck
-  experimental-drive run can still report `ran`; use downtown for gate
-  comparisons. Each leg's log line has its time and distance; keep those lines
-  with the result, and do not compare drive figures across machines.
-With `VICTORY_BENCH`, the run's time and its figures start when the route
-starts; the first 30 seconds of the route are left out, and
-`bench_stats.txt` names the route and says whether it ran or stopped. The game
-log has a `bench route:` line for the start, each lap or leg, and anything that
-stops the route. A route that cannot start (another game build, a fault in a
-game call, a failed spawn) is not recorded as a route: the benchmark is timed
-and skipped as a normal run. A failure after setup has begun to change the
-world (a ground or spawn timeout, a refused car) is marked
-`route_status=failed_after_setup`; that run is not comparable and should not
-be submitted. A route that stops after starting is recorded as
-`route_status=stopped`; the game may then be in an inconsistent state, so
-restart it.
-The routes need game build 1.0.2.1 (Xbox Series) and do not mix with ViceHook,
-which hooks the same game function.
-
-## Diagnostics and development
-
-Build the diagnostics profile with `PROFILE=diag ./build.sh`. Page sampling, RT
-timestamps, capture/replay, shader optimization switches and the Xbox frame
-comparison are documented in
+`./build.sh` builds the Windows executable. `./update.sh` merges upstream and rebuilds. The
+upstream documentation, including diagnostics, benchmarks and patches, is in
+[docs/UPSTREAM-README.md](docs/UPSTREAM-README.md), [docs/BUILD.md](docs/BUILD.md) and
 [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md).
-
-`tools/session-fps.sh [log] [min-draws]` summarizes in-world `stats: frame`
-samples.
-
-## Troubleshooting: Wine crashes and freezes
-
-A crash in `ntdll.dll` (`RtlWakeAddressSingle`, a read near null) or a random
-freeze, minutes or hours in, points to a known Wine wait-on-address race. It is
-fixed by Wine commit `81e52628b` (2026-10-14). `tools/wake-race.sh` tests
-whether your Wine or Proton has the fix.
-
-## Patches
-
-Changes to Mesa, vkd3d-proton and Wine are in `patches/`. Edit under
-`deps/<name>`, rebuild with `./setup.sh <name>`, and save with
-`tools/patch.sh <name>`.
-
-## Repacks and third-party distributions
-
-This project does not collaborate with, endorse or support repacks that include
-proprietary code, assets, keys or cracks. Such a package is not this project,
-and problems it causes are out of scope. Do not ask for, link to or distribute
-them.
-
-If you share a build, share this repository's source only and let each user
-supply their own copy. Do not put proprietary files in a release archive.
 
 ## Credits
 
-[VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors,
-through [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),
-[fxceless](https://github.com/fxceless/victory-fork),
-[DexNom](https://github.com/DexNom/VIctory),
-[Belobug](https://github.com/Belobug/VIctory-Belobug-AMD),
-[FQY55kai](https://github.com/FQY55kai/ZJOU-VICTORY),
-[myokex](https://github.com/myokex/victory-amd),
-[triippywhale](https://github.com/triippywhale/VIctory-7900XTX),
-[trustno1-coder](https://github.com/trustno1-coder/VIctory-NVIDIA),
-[PastiiJay](https://github.com/PastiiJay/klbf-lab), Geckomacabre,
-cxy0072019-sketch and [gassy](https://codeberg.org/erry/coasting/src/branch/sex).
+- [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors: the runtime itself.
+- [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz and contributors: the Linux
+  version with the shared-memory driver this fork is built on. Its own credits are in
+  [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md#credits).
+- [victory-rx580 / Old Wolf](https://github.com/bymsec/victory-rx580) by bymsec: the idea of
+  running mesh shaders as vertex shaders on the RX 580, the skip lists, the game step and ambient
+  floor switches.
+- [larp](https://github.com/larpcity/larp) and jaxe: fixes ported from them (stream budget,
+  vertex range checks, water read-backs).
+- Art: photos by Carol M. Highsmith (Library of Congress) and Marc Averette, public domain.
+  Overlay font Oswald (SIL Open Font License). Details in [docs/art/lowrider/README.md](docs/art/lowrider/README.md).
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE). Third-party notices are in
-[THIRD-PARTY.md](THIRD-PARTY.md).
+GPL-3.0-or-later, like the projects it is built on. See [LICENSE](LICENSE). Third-party notices
+are in [THIRD-PARTY.md](THIRD-PARTY.md).

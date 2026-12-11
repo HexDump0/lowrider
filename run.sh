@@ -87,7 +87,7 @@ fi
 for kv in "$@"; do case "$kv" in VICTORY_PRESET=*) preset=${kv#VICTORY_PRESET=};; esac; done
 case "$preset" in
   "") ;;
-  potato|low|medium|high|ultra)
+  potato|low|medium|high|ultra|lowrider)
     if [ -f "$root/presets/$preset.conf" ]; then
       set -a
       source "$root/presets/$preset.conf"
@@ -97,7 +97,7 @@ case "$preset" in
       echo "warning: preset '$preset' has no presets/$preset.conf" >&2
     fi
     ;;
-  *) echo "warning: unknown preset '$preset' (potato, low, medium, high, ultra)" >&2;;
+  *) echo "warning: unknown preset '$preset' (potato, low, medium, high, ultra, lowrider)" >&2;;
 esac
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'

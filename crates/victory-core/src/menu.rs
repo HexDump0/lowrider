@@ -684,7 +684,7 @@ mod tests {
         let presets = load_presets(&defs, &settings);
         assert_eq!(
             presets.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
-            ["potato", "low", "medium", "high", "ultra"]
+            ["potato", "low", "medium", "high", "ultra", "lowrider"]
         );
         assert!(
             presets
