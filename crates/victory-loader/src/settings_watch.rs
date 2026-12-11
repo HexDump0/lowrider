@@ -39,6 +39,10 @@ static PIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(f
 const MOTION_BLUR: usize = 0x11c;
 const RT_DYNAMIC_SHADOWS: usize = 0x141;
 const MAX_TEX_UPGRADES: usize = 0x110;
+const LOD_SCALE: usize = 0xd4;
+/// `VICTORY_SETTINGS_LOD_SCALE=<0.1-1.5>` (off without it): the live `lodScale` (+0xd4, 1.0 on
+/// Series S), as the settings file would set it on a PC build; f32 bits, 0 off.
+static LOD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The pinned values written into the live settings at `settings`.
 unsafe fn pin(settings: usize) {
@@ -59,9 +63,21 @@ unsafe fn pin(settings: usize) {
         SAID.call_once(|| {
             tracing::info!(motion_blur = b, rt_dynamic_shadows = r, max_tex_upgrades = t, "settings pin: the title's values; now motion blur 0, RT dynamic shadows 0, texture upgrades 15 (VICTORY_SETTINGS_PIN)");
         });
-        blur.write_volatile(0);
-        rt.write_volatile(0);
-        tex.write_volatile(15);
+        if PIN.load(Ordering::Relaxed) {
+            blur.write_volatile(0);
+            rt.write_volatile(0);
+            tex.write_volatile(15);
+        }
+        let lod = LOD.load(Ordering::Relaxed);
+        if lod != 0 {
+            let at = (settings + LOD_SCALE) as *mut f32;
+            let was = at.read_volatile();
+            if (0.0..=4.0).contains(&was) {
+                at.write_volatile(f32::from_bits(lod));
+                static LOD_SAID: std::sync::Once = std::sync::Once::new();
+                LOD_SAID.call_once(|| tracing::info!(was, now = f32::from_bits(lod), "settings pin: lodScale (VICTORY_SETTINGS_LOD_SCALE)"));
+            }
+        }
     }
 }
 
@@ -69,7 +85,7 @@ extern "system" fn apply_seen(settings: usize, flags: usize, _r8: usize, ret: us
     if settings == 0 {
         return;
     }
-    if PIN.load(Ordering::Relaxed) {
+    if PIN.load(Ordering::Relaxed) || LOD.load(Ordering::Relaxed) != 0 {
         // SAFETY: the settings ApplySettings is about to read.
         unsafe { pin(settings) };
     }
@@ -124,7 +140,12 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     let on = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
     WATCH.store(on("VICTORY_SETTINGS_WATCH"), Ordering::Relaxed);
     PIN.store(on("VICTORY_SETTINGS_PIN"), Ordering::Relaxed);
-    if !WATCH.load(Ordering::Relaxed) && !PIN.load(Ordering::Relaxed) {
+    if let Some(v) = std::env::var("VICTORY_SETTINGS_LOD_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok())
+        && (0.1..=1.5).contains(&v)
+    {
+        LOD.store(v.to_bits(), Ordering::Relaxed);
+    }
+    if !WATCH.load(Ordering::Relaxed) && !PIN.load(Ordering::Relaxed) && LOD.load(Ordering::Relaxed) == 0 {
         return;
     }
     BASE.store(base, Ordering::Relaxed);
