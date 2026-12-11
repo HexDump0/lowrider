@@ -74,7 +74,7 @@ const DEBUG_PACING_LINES: u32 = 1 << 4;
 /// Tear lines, reset indicators, debug view and pacing lines.
 const DEBUG_FLAGS: u32 = 0b111 | DEBUG_PACING_LINES;
 const FFX_USAGE_UAV: u32 = 1 << 1;
-const FFX_COMPUTE_READ: u32 = 1 << 2;
+pub(crate) const FFX_COMPUTE_READ: u32 = 1 << 2;
 const FFX_PIXEL_READ: u32 = 1 << 3;
 const HOST_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 
@@ -592,7 +592,32 @@ fn slotting() -> std::sync::MutexGuard<'static, slot::Slot> {
     SLOT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `VICTORY_FG_ASYNC=1`: the direct path interpolates on a compute queue of its own, beside
+/// the title's next frame; the generated frame is presented once the CPU sees it done.
+pub(crate) fn async_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_FG_ASYNC").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// A generated frame waits for its interpolation on the compute queue ([`async_compute`]).
+static GEN_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_generated_pending(on: bool) {
+    GEN_PENDING.store(on, Ordering::Release);
+}
+
+pub(crate) fn generated_pending() -> bool {
+    GEN_PENDING.load(Ordering::Acquire)
+}
+
 pub(crate) fn after_submit(units: usize) {
+    if generated_pending()
+        && let Some(host) = crate::host::host()
+    {
+        host.present_generated();
+    }
     let n = UNITS.fetch_add(units as u64, Ordering::Relaxed) + units as u64;
     if n >= DUE.load(Ordering::Relaxed)
         && let Some(host) = crate::host::host()
@@ -603,6 +628,14 @@ pub(crate) fn after_submit(units: usize) {
 
 /// Whether a real frame is still deferred.
 pub(crate) fn idle() -> bool {
+    if generated_pending() {
+        if let Some(host) = crate::host::host() {
+            host.present_generated();
+        }
+        if generated_pending() {
+            return true;
+        }
+    }
     if !DEFERRED.load(Ordering::Relaxed) {
         return false;
     }
@@ -1740,6 +1773,30 @@ impl Presentation {
         display: [u32; 2],
         rect: [u32; 4],
     ) -> bool {
+        self.generate_raw(
+            chain,
+            list.list.as_raw(),
+            scene,
+            output,
+            display,
+            rect,
+            FFX_COMPUTE_READ | FFX_PIXEL_READ,
+        )
+    }
+
+    /// [`Self::generate_into`] into any open list (a compute list on the async path,
+    /// [`async_compute`]), the two textures in FFX state `state` before and after.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn generate_raw(
+        &mut self,
+        chain: &IDXGISwapChain3,
+        raw: *mut c_void,
+        scene: &ID3D12Resource,
+        output: &ID3D12Resource,
+        display: [u32; 2],
+        rect: [u32; 4],
+        state: u32,
+    ) -> bool {
         let Some((id, reset)) = self.direct.as_mut().and_then(|d| d.pending.take()) else {
             return false;
         };
@@ -1758,7 +1815,7 @@ impl Presentation {
                 0,
                 usage,
             ],
-            state: FFX_COMPUTE_READ | FFX_PIXEL_READ,
+            state,
         };
         let empty = Resource {
             resource: null_mut(),
@@ -1767,7 +1824,7 @@ impl Presentation {
         };
         let mut desc = Generate {
             header: header(DISPATCH),
-            list: list.list.as_raw(),
+            list: raw,
             color: texture(scene, 0),
             output: [texture(output, FFX_USAGE_UAV), empty, empty, empty],
             count: 1,

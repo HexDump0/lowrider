@@ -4791,11 +4791,17 @@ impl Host {
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
+        self.execute_own_fenced(list).0
+    }
+
+    /// [`Self::execute_own`], and the value the host fence takes when the list has run.
+    fn execute_own_fenced(&self, list: &HostList) -> (u64, u64) {
         late_threads();
         let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
-            return 0;
+            return (0, 0);
         };
         let number = sent.number;
+        let fence_value = *submitted;
         {
             let mut line = line();
             let Line {
@@ -4824,7 +4830,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        (number, fence_value)
     }
 
     pub(crate) fn queue_drained<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -8320,6 +8326,59 @@ struct Presenter {
     deferred: Option<u64>,
     present_timing: crate::framegen::PresentTiming,
     last_present: Option<std::time::Instant>,
+    /// The direct path's interpolation on a compute queue ([`crate::framegen::async_compute`]).
+    fg_async: Option<FgAsync>,
+    fg_async_failed: bool,
+}
+
+/// `VICTORY_FG_ASYNC=1`: the direct path's interpolation runs on a compute queue of its own,
+/// after the present's list (the scene for the generator and the real frame R composed) and
+/// beside the title's next submissions; the generated frame G is composed and presented once
+/// the CPU sees the interpolation done ([`Host::present_generated`]), then R is deferred as on
+/// the plain direct path. On the present's list it cost ~4.7 ms of each real frame at 1080p
+/// (RX 580, 12-11: 8.92 fps without frame generation, 8.47 with).
+struct FgAsync {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    event: HANDLE,
+    value: u64,
+    /// Compute lists, with the fence value their last use signals.
+    lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>,
+    /// Lists composing G, with the submission each last flew in.
+    composes: Vec<(HostList, u64)>,
+    pending: Option<PendingGen>,
+}
+
+/// A generated frame waiting for its interpolation.
+struct PendingGen {
+    value: u64,
+    slot: usize,
+    frame: u64,
+    scene: ID3D12Resource,
+    generated: ID3D12Resource,
+    ui: ID3D12Resource,
+    display: [u32; 2],
+}
+
+impl FgAsync {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        // SAFETY: plain object creation.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+                ..Default::default()
+            })?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let event = CreateEventW(None, false, false, None)?;
+            Ok(Self { queue, fence, event, value: 0, lists: Vec::new(), composes: Vec::new(), pending: None })
+        }
+    }
+
+    fn done(&self) -> u64 {
+        // SAFETY: our fence.
+        unsafe { self.fence.GetCompletedValue() }
+    }
 }
 
 /// The frame rate, shown in the window's caption every second and logged every
@@ -8917,6 +8976,7 @@ impl Host {
         let state_u32 = state;
         let p = presenter.as_mut()?;
         // R must be copied out before this frame's list rewrites it or the chain changes.
+        self.flush_generated(p, true, true);
         self.flush_deferred(p, crate::framegen::Trigger::Title);
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
@@ -9443,6 +9503,8 @@ impl Host {
             deferred,
             present_timing,
             format,
+            fg_async,
+            fg_async_failed,
             ..
         } = p;
         let fg = direct.as_mut()?;
@@ -9593,6 +9655,126 @@ impl Host {
             tracing::warn!(error = %e, "FidelityFX frame generation (direct): the frame was not drawn for the generator");
             ui.finish(copy);
             return None;
+        }
+        if crate::framegen::async_compute() && !*fg_async_failed && fg_async.is_none() {
+            match FgAsync::new(&self.device) {
+                Ok(a) => {
+                    tracing::info!("FidelityFX frame generation (direct): interpolating on a compute queue of its own (VICTORY_FG_ASYNC)");
+                    *fg_async = Some(a);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "FidelityFX frame generation (direct): no compute queue; interpolating in the present's list");
+                    *fg_async_failed = true;
+                }
+            }
+        }
+        if let Some(fa) = fg_async.as_mut() {
+            let npr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+            let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            let real_state = crate::framegen::REAL_STATE;
+            fg.mark(self, copy, i, 2);
+            fg.mark(self, copy, i, 3);
+            panel.draw(self, copy, ui.texture(), (display[0], display[1]), frame_size, *format);
+            ui.finish(copy);
+            // SAFETY: an open list; every texture lives through it.
+            let composed = unsafe {
+                list.ResourceBarrier(&[transition(&real, real_state, target)]);
+                let composed = composer.record(
+                    self,
+                    slot(3),
+                    list,
+                    [(&scene, rgba), (ui.texture(), rgba)],
+                    &real,
+                    (display[0], display[1]),
+                    full,
+                );
+                list.ResourceBarrier(&[
+                    transition(&real, target, real_state),
+                    transition(&scene, shader_read, npr),
+                    transition(&generated, shader_read, npr),
+                ]);
+                composed
+            };
+            fg.mark(self, copy, i, 4);
+            copy.close();
+            let held = fg.take_held();
+            let (flown, fence_value) = self.execute_own_fenced(copy);
+            ahead[i].1 = flown;
+            ahead[i].2 = held;
+            let generated_ok = composed.is_ok() && {
+                let done = fa.done();
+                let k = fa.lists.iter().position(|l| l.2 <= done).or_else(|| {
+                    // SAFETY: plain object creation.
+                    let made: windows::core::Result<_> = unsafe {
+                        (|| {
+                            let allocator: ID3D12CommandAllocator =
+                                self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                            let list: ID3D12GraphicsCommandList =
+                                self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
+                            list.Close()?;
+                            Ok((allocator, list))
+                        })()
+                    };
+                    let (allocator, list) = made.ok()?;
+                    fa.lists.push((allocator, list, 0));
+                    Some(fa.lists.len() - 1)
+                });
+                match k {
+                    None => false,
+                    Some(k) => {
+                        let (allocator, clist, _) = &fa.lists[k];
+                        // SAFETY: a list whose last use has run; the textures live through it
+                        // (kept by the present's list, which has run first, and by the pending G).
+                        unsafe {
+                            let reset = allocator.Reset().is_ok() && clist.Reset(allocator, None).is_ok();
+                            let ok = reset
+                                && fg.generate_raw(
+                                    swap_chain,
+                                    clist.as_raw(),
+                                    &scene,
+                                    &generated,
+                                    display,
+                                    rect,
+                                    crate::framegen::FFX_COMPUTE_READ,
+                                );
+                            let closed = reset && clist.Close().is_ok();
+                            let _ = fa.queue.Wait(&self.fence, fence_value);
+                            if ok && closed {
+                                fa.queue.ExecuteCommandLists(&[Some(clist.cast().unwrap())]);
+                            }
+                            fa.value += 1;
+                            let _ = fa.queue.Signal(&fa.fence, fa.value);
+                            fa.lists[k].2 = fa.value;
+                            ok && closed
+                        }
+                    }
+                }
+            };
+            if let Err(e) = &composed {
+                tracing::warn!(error = %e, "FidelityFX frame generation (direct): not composed");
+            }
+            fa.pending = Some(PendingGen {
+                value: fa.value,
+                slot: i,
+                frame,
+                scene: scene.clone(),
+                generated: generated.clone(),
+                ui: ui.texture().clone(),
+                display,
+            });
+            crate::framegen::set_generated_pending(true);
+            if !generated_ok {
+                // G is not made: its list only puts the textures back; R goes at once.
+                self.flush_generated(p, true, false);
+                let mut showing = crate::timeline::span("the host's Present");
+                crate::framegen::direct_broken();
+                let presented = self.present_real(p, frame, false, &mut showing);
+                showing.end();
+                return Some(presented.then_some(false));
+            }
+            self.flush_generated(p, false, true);
+            return Some(Some(false));
         }
         fg.mark(self, copy, i, 2);
         if !fg.generate_into(swap_chain, copy, &scene, &generated, display, rect) {
@@ -9821,6 +10003,132 @@ impl Host {
         p.meter.record_present(p.hwnd, status)
     }
 
+    /// Sends G's list and presents G once its interpolation is done (`force`: waits for it,
+    /// at most 200 ms); `show` false only puts the textures back. Then R is deferred.
+    fn flush_generated(&self, p: &mut Presenter, force: bool, show: bool) {
+        let Some(fa) = p.fg_async.as_mut() else {
+            return;
+        };
+        let Some(value) = fa.pending.as_ref().map(|g| g.value) else {
+            return;
+        };
+        if fa.done() < value {
+            if !force {
+                return;
+            }
+            // SAFETY: our fence and event.
+            unsafe {
+                if fa.fence.SetEventOnCompletion(value, fa.event).is_ok() {
+                    WaitForSingleObject(fa.event, 200);
+                }
+                if fa.done() < value {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::warn!("FidelityFX frame generation (async): an interpolation took over 200 ms; the present queue waits for it"));
+                    let _ = self.queue.Wait(&fa.fence, value);
+                }
+            }
+        }
+        let Some(g) = fa.pending.take() else {
+            return;
+        };
+        crate::framegen::set_generated_pending(false);
+        let finished = FINISHED.load(Ordering::Acquire);
+        let k = fa.composes.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+            let list = self.new_list().ok()?;
+            list.close();
+            fa.composes.push((list, 0));
+            Some(fa.composes.len() - 1)
+        });
+        let Some(k) = k else {
+            return;
+        };
+        let npr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let shader_read = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        let c = &fa.composes[k].0;
+        c.reset();
+        c.keep(&g.scene);
+        c.keep(&g.generated);
+        c.keep(&g.ui);
+        let list = &c.list;
+        // SAFETY: an open list; the textures live through it.
+        unsafe {
+            list.ResourceBarrier(&[transition(&g.scene, npr, shader_read), transition(&g.generated, npr, shader_read)]);
+        }
+        let mut composed = false;
+        if show
+            && let Some(composer) = p.direct_composer.as_mut()
+        {
+            // SAFETY: our swap chain.
+            let back = unsafe { p.swap_chain.GetBuffer::<ID3D12Resource>(p.swap_chain.GetCurrentBackBufferIndex()) };
+            if let Ok(back) = back {
+                c.keep(&back);
+                let (present, target) = (D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+                // SAFETY: as above.
+                unsafe {
+                    list.ResourceBarrier(&[transition(&back, present, target)]);
+                    composed = composer
+                        .record(
+                            self,
+                            g.slot * 4 + 2,
+                            list,
+                            [(&g.generated, rgba), (&g.ui, rgba)],
+                            &back,
+                            (g.display[0], g.display[1]),
+                            (0, 0, g.display[0], g.display[1]),
+                        )
+                        .is_ok();
+                    list.ResourceBarrier(&[transition(&back, target, present)]);
+                }
+            }
+        }
+        c.close();
+        let flown = self.execute_own(c);
+        fa.composes[k].1 = flown;
+        if let Some(a) = p.ahead.get_mut(g.slot) {
+            a.1 = a.1.max(flown);
+        }
+        if !show {
+            return;
+        }
+        let mut showing = crate::timeline::span("the host's Present");
+        if !composed {
+            crate::framegen::direct_broken();
+            self.present_real(p, g.frame, false, &mut showing);
+            showing.end();
+            return;
+        }
+        let started = std::time::Instant::now();
+        // SAFETY: our swap chain; its current buffer holds G+U.
+        let status = unsafe { p.swap_chain.Present(DIRECT_SYNC_INTERVAL, DXGI_PRESENT(0)) };
+        crate::framegen::direct_presented(true, started.elapsed().as_micros() as u64);
+        if status == windows::Win32::Foundation::S_OK {
+            p.deferred = Some(g.frame);
+            crate::framegen::deferred(flown);
+            showing.end();
+            return;
+        }
+        let failed = status.is_err();
+        if failed && let Some(fg) = p.direct.as_mut() {
+            fg.present_failed(&p.swap_chain, status.0 as u32);
+        }
+        crate::framegen::direct_broken();
+        self.present_real(p, g.frame, !failed, &mut showing);
+        showing.end();
+    }
+
+    /// On the sender between submissions: G, if its interpolation is done.
+    pub(crate) fn present_generated(&self) {
+        let mut presenter = match self.presenter.try_lock() {
+            Ok(presenter) => presenter,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        if let Some(p) = presenter.as_mut() {
+            self.flush_generated(p, false, true);
+        }
+    }
+
     fn flush_deferred(&self, p: &mut Presenter, trigger: crate::framegen::Trigger) {
         let Some(frame) = p.deferred.take() else {
             return;
@@ -9920,6 +10228,8 @@ impl Host {
                 deferred: None,
                 present_timing: Default::default(),
                 last_present: None,
+                fg_async: None,
+                fg_async_failed: false,
             })
         }
     }

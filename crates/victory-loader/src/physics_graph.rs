@@ -31,6 +31,8 @@ const START: (usize, usize) = (0x390_e04d, 0x206_4de0);
 const CLOSE: (usize, usize) = (0x390_e092, 0x206_4e30);
 /// Seconds after the world was first drawn (30 frames in a row) before the dump.
 const AFTER_SECONDS: u64 = 90;
+/// [`AFTER_SECONDS`], or `VICTORY_PHYSICS_GRAPH_DUMP_AFTER`.
+static AFTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(AFTER_SECONDS);
 const MAX_NODES: usize = 4096;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -168,7 +170,7 @@ static KICK_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// Called at the kick's entry with its arguments and the caller's return address.
 extern "system" fn kick_seen(p: usize, idx: usize, batch: usize, ret: usize) {
-    if !(2..=3).contains(&STAGE.load(Ordering::Acquire)) {
+    if !logging() {
         return;
     }
     let base = BASE.load(Ordering::Relaxed);
@@ -200,18 +202,98 @@ extern "system" fn kick_seen(p: usize, idx: usize, batch: usize, ret: usize) {
     KICKS.lock().unwrap_or_else(|e| e.into_inner()).push(line);
 }
 
-/// Hooks the kick's entry for [`kick_seen`]. Whether it did.
+/// The run (+0x509b890, `fn(manager, node, batch)`: a job is checked and queued for the
+/// workers in state 2, a fence completed inline) and the completion (+0x4e53c30, `fn(node,
+/// batch, successors)`): hooked as the kick is, to learn who starts the jobs (12-11: no job
+/// of the physics graph is ever kicked).
+const RUN: usize = 0x509_b890;
+const RUN_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20];
+const DONE: usize = 0x4e5_3c30;
+const DONE_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54];
+
+/// The physics graph's index of node `q`, if it is one of its nodes.
+unsafe fn index_of(p: usize, q: usize) -> Option<usize> {
+    // SAFETY: the caller's.
+    unsafe {
+        let n = (rd::<u32>(p + 0x3c) as usize).min(MAX_NODES);
+        let nodes: usize = rd(p + 0x40);
+        (0..n).find(|&i| rd::<usize>(nodes + 8 * i) == q)
+    }
+}
+
+fn logging() -> bool {
+    (2..=3).contains(&STAGE.load(Ordering::Acquire)) || FROZEN_LOG.load(Ordering::Acquire)
+}
+
+/// Called at the run's entry.
+extern "system" fn run_seen(p: usize, q: usize, batch: usize, ret: usize) {
+    if !logging() {
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: the title's phase manager and its nodes, read racily (a diagnostic).
+    let line = unsafe {
+        if p != rd::<usize>(base + PHASES) || p == 0 {
+            return;
+        }
+        let Some(i) = index_of(p, q) else { return };
+        format!(
+            "  run#{} n{i} kind={} state={} f7={} batch={} from +{:#x} tid={} ph968={}",
+            KICK_SEQ.fetch_add(1, Ordering::Relaxed),
+            rd::<u8>(q + 0xe0),
+            rd::<u32>(q + 0xf0),
+            rd::<u8>(q + 0xf7),
+            batch != 0,
+            ret.wrapping_sub(base).wrapping_sub(5),
+            windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+            rd::<u32>(p + 0x968) as i32,
+        )
+    };
+    KICKS.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+}
+
+/// Called at the completion's entry.
+extern "system" fn done_seen(q: usize, _batch: usize, succ: usize, ret: usize) {
+    if !logging() {
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: as above.
+    let line = unsafe {
+        let p: usize = rd(base + PHASES);
+        if p == 0 {
+            return;
+        }
+        let Some(i) = index_of(p, q) else { return };
+        format!(
+            "  done#{} n{i} kind={} state={} succ_arg={} from +{:#x} tid={} ph968={} left={}",
+            KICK_SEQ.fetch_add(1, Ordering::Relaxed),
+            rd::<u8>(q + 0xe0),
+            rd::<u32>(q + 0xf0),
+            succ & 0xff,
+            ret.wrapping_sub(base).wrapping_sub(5),
+            windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+            rd::<u32>(p + 0x968) as i32,
+            rd::<u32>(p + 0xb0),
+        )
+    };
+    KICKS.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+}
+
+/// Hooks the entry of the title's function at `rva` (whose first bytes, `prologue`, are
+/// whole position-independent instructions, at least five bytes) so that `handler` sees its
+/// first three arguments and the caller's return address first. Whether it did.
 ///
 /// # Safety
 /// As [`apply_asked`].
-unsafe fn hook_kick(base: usize, size: usize) -> bool {
-    let at = base + KICK;
-    if KICK + KICK_PROLOGUE.len() > size {
+pub(crate) unsafe fn hook_entry(base: usize, size: usize, rva: usize, prologue: &[u8], handler: usize) -> bool {
+    let at = base + rva;
+    if rva + prologue.len() > size || prologue.len() < 5 {
         return false;
     }
     // SAFETY: inside the mapped image.
-    if unsafe { std::slice::from_raw_parts(at as *const u8, KICK_PROLOGUE.len()) } != KICK_PROLOGUE {
-        tracing::warn!("physics graph dump: the kick's entry is not the known one (another build?)");
+    if unsafe { std::slice::from_raw_parts(at as *const u8, prologue.len()) } != prologue {
+        tracing::warn!(rva = format_args!("{rva:#x}"), "physics graph dump: the entry is not the known one (another build?)");
         return false;
     }
     let Some(place) = crate::console_insn::near(at) else {
@@ -221,17 +303,17 @@ unsafe fn hook_kick(base: usize, size: usize) -> bool {
         0x51, 0x52, 0x41, 0x50, 0x41, 0x51, // push rcx, rdx, r8, r9
         0x48, 0x83, 0xec, 0x28, // sub rsp, 0x28
         0x4c, 0x8b, 0x4c, 0x24, 0x48, // mov r9, [rsp+0x48] (the return address)
-        0x48, 0xb8, // mov rax, kick_seen
+        0x48, 0xb8, // mov rax, handler
     ];
-    stub.extend((kick_seen as usize as u64).to_le_bytes());
+    stub.extend((handler as u64).to_le_bytes());
     stub.extend([
         0xff, 0xd0, // call rax
         0x48, 0x83, 0xc4, 0x28, // add rsp, 0x28
         0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, // pop r9, r8, rdx, rcx
     ]);
-    stub.extend(KICK_PROLOGUE);
-    stub.extend([0x48, 0xb8]); // mov rax, the kick after its prologue
-    stub.extend(((at + KICK_PROLOGUE.len()) as u64).to_le_bytes());
+    stub.extend(prologue);
+    stub.extend([0x48, 0xb8]); // mov rax, the function after its prologue
+    stub.extend(((at + prologue.len()) as u64).to_le_bytes());
     stub.extend([0xff, 0xe0]); // jmp rax
     let Ok(rel) = i32::try_from(place as i64 - (at as i64 + 5)) else {
         return false;
@@ -240,17 +322,37 @@ unsafe fn hook_kick(base: usize, size: usize) -> bool {
     unsafe { std::ptr::copy_nonoverlapping(stub.as_ptr(), place as *mut u8, stub.len()) };
     let [a, b, c, d] = rel.to_le_bytes();
     let mut jump = vec![0xe9, a, b, c, d];
-    jump.resize(KICK_PROLOGUE.len(), 0x90);
-    // SAFETY: the title's code, which nothing runs yet: the prologue's eleven bytes.
+    jump.resize(prologue.len(), 0x90);
+    // SAFETY: the title's code, which nothing runs yet: the prologue's bytes.
     unsafe { crate::descriptor_sites::write_code(at, &jump, jump.len()) }
+}
+
+/// Set while an extra step is frozen ([`frozen`]): the hooks log again.
+static FROZEN_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From [`crate::physics_substep`] when an extra step has not returned in 5 s: logs from
+/// then on, and prints the graph and what ran since the last point, twice 2 s apart.
+pub fn frozen() {
+    if STAGE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    FROZEN_LOG.store(true, Ordering::Release);
+    for k in 0..2 {
+        force_point(if k == 0 { "frozen extra step" } else { "frozen extra step, 2 s later" });
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
 }
 
 /// One point of the frame: the whole table the first time, then the changes.
 fn point(name: &str) {
-    let stage = STAGE.load(Ordering::Acquire);
-    if !(2..=3).contains(&stage) {
+    if !(2..=3).contains(&STAGE.load(Ordering::Acquire)) {
         return;
     }
+    force_point(name);
+}
+
+fn force_point(name: &str) {
+    let stage = STAGE.load(Ordering::Acquire).max(2);
     let base = BASE.load(Ordering::Relaxed);
     // SAFETY: the title's pointer to its phase manager.
     let p: usize = unsafe { rd(base + PHASES) };
@@ -335,7 +437,7 @@ extern "system" fn reset(p: usize) {
     if stage == 1 && victory_core::bench::world_frames() >= 30 {
         SEEN.get_or_init(std::time::Instant::now);
     }
-    if stage == 1 && SEEN.get().is_some_and(|t| t.elapsed().as_secs() >= AFTER_SECONDS) {
+    if stage == 1 && SEEN.get().is_some_and(|t| t.elapsed().as_secs() >= AFTER.load(Ordering::Relaxed)) {
         STAGE.store(2, Ordering::Release);
     } else if (2..=3).contains(&stage) {
         STAGE.store(stage + 1, Ordering::Release);
@@ -404,7 +506,14 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         }
     }
     // SAFETY: the caller's.
-    let kicks = unsafe { hook_kick(base, size) };
+    let kicks = unsafe {
+        hook_entry(base, size, KICK, &KICK_PROLOGUE, kick_seen as *const () as usize)
+            && hook_entry(base, size, RUN, &RUN_PROLOGUE, run_seen as *const () as usize)
+            && hook_entry(base, size, DONE, &DONE_PROLOGUE, done_seen as *const () as usize)
+    };
+    if let Some(s) = std::env::var("VICTORY_PHYSICS_GRAPH_DUMP_AFTER").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        AFTER.store(s, Ordering::Relaxed);
+    }
     STAGE.store(1, Ordering::Release);
     tracing::info!(kicks, "physics graph dump: bracket calls hooked (VICTORY_PHYSICS_GRAPH_DUMP)");
     println!("physics graph dump: on");

@@ -117,7 +117,18 @@ struct Start {
     i968: u32,
     i96c: u32,
     done: Vec<bool>,
+    /// Each node's first [`NODE_BYTES`] bytes as the title armed them for this frame.
+    bytes: Vec<[u8; NODE_BYTES]>,
 }
+
+/// A node's bytes kept by [`start_of`]; [`ARMED`] of them are put back by [`rearm`].
+const NODE_BYTES: usize = 0x100;
+/// What arms a node (12-11, freeze diag + RE): `+0x70` counter and `+0x72`/`+0x78..` group
+/// successors; `+0x90`/`+0x98` the successor nodes and `+0xa0..` the bits of those already
+/// told (set as each is told, +0x144e53760); `+0xcb`/`+0xcc` a job's predecessors left
+/// (counted down by +0x144e53880, the job queued for the workers at 0: never re-armed, they
+/// wrapped to 255 and phase 1 waited forever); `+0xf0` state, `+0xf7` predicate asked.
+const ARMED: std::ops::Range<usize> = 0x70..NODE_BYTES;
 
 unsafe fn start_of(base: usize) -> Option<Start> {
     // SAFETY: the title's pointer and its manager's fields.
@@ -128,10 +139,29 @@ unsafe fn start_of(base: usize) -> Option<Start> {
         }
         let n = (((p + 0x3c) as *const u32).read_volatile() as usize).min(4096);
         let nodes = ((p + 0x40) as *const usize).read_volatile();
-        let done = (0..n)
-            .map(|i| {
-                let q = ((nodes + 8 * i) as *const usize).read_volatile();
-                q != 0 && ((q + 0xf0) as *const u32).read_volatile() == 0
+        // Phase 0's jobs may still run when the simulation is called (its wait comes inside
+        // the simulation, after phase 1 started): wait for its counter (`[P+0x9a0]`, at most
+        // 100 ms), so they are seen done. Seen running, they were armed again and never ran:
+        // the frame's graph never ended (12-11, the second cut frame).
+        let since = std::time::Instant::now();
+        while ((p + 0x9a0) as *const u32).read_volatile() & 0x7fff_ffff != 0
+            && since.elapsed() < std::time::Duration::from_millis(100)
+        {
+            std::thread::yield_now();
+        }
+        let ptrs: Vec<usize> = (0..n).map(|i| ((nodes + 8 * i) as *const usize).read_volatile()).collect();
+        let done = ptrs
+            .iter()
+            .map(|&q| q != 0 && matches!(((q + 0xf0) as *const u32).read_volatile(), 0 | 3 | 4))
+            .collect();
+        let bytes = ptrs
+            .iter()
+            .map(|&q| {
+                let mut b = [0u8; NODE_BYTES];
+                if q != 0 {
+                    std::ptr::copy_nonoverlapping(q as *const u8, b.as_mut_ptr(), NODE_BYTES);
+                }
+                b
             })
             .collect();
         Some(Start {
@@ -139,13 +169,13 @@ unsafe fn start_of(base: usize) -> Option<Start> {
             i968: ((p + 0x968) as *const u32).read_volatile(),
             i96c: ((p + 0x96c) as *const u32).read_volatile(),
             done,
+            bytes,
         })
     }
 }
 
 unsafe fn rearm(base: usize, start: &Start) {
     let (p, i968, i96c) = (start.p, start.i968, start.i96c);
-    use std::sync::atomic::AtomicU16;
     // SAFETY: the title's phase manager and its nodes, written on its update thread once the
     // last step's jobs are done (waited for below), as the title's own re-arm writes them.
     unsafe {
@@ -173,24 +203,35 @@ unsafe fn rearm(base: usize, start: &Start) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let mut armed = 0u32;
+        // Offsets outside ARMED that differ from the start (logged once: what else running changes).
+        let mut outside = std::collections::BTreeSet::new();
         for i in 0..n {
             let q = node(i);
-            if q == 0 || state(q) != 0 || start.done.get(i).copied().unwrap_or(true) {
+            if q == 0 || start.done.get(i).copied().unwrap_or(true) {
                 continue;
             }
-            match ((q + 0xe0) as *const u8).read_volatile() {
-                1 => {
-                    (*((q + 0x70) as *const AtomicU16)).store(1, Ordering::Release);
-                    (*((q + 0xf0) as *const AtomicU32)).store(1, Ordering::Release);
-                }
-                0 => {
-                    ((q + 0xf7) as *mut u8).write_volatile(0);
-                    (*((q + 0xf0) as *const AtomicU32)).store(2, Ordering::Release);
-                }
-                _ => continue,
+            let Some(was) = start.bytes.get(i) else { continue };
+            if !matches!(was[0xe0], 0 | 1) {
+                continue;
             }
-            armed += 1;
+            // A node the last step did not complete (phase 10's fence, a late job) is armed
+            // again too: else the next step tells it of its predecessors a second time and
+            // its count wraps (12-11: the frame's graph never ended, the next reset hung).
+            let completed = match state(q) {
+                0 => true,
+                3 | 4 => continue,
+                _ => false,
+            };
+            let now = std::slice::from_raw_parts(q as *const u8, NODE_BYTES);
+            outside.extend((0..ARMED.start).filter(|&k| now[k] != was[k]));
+            std::ptr::copy_nonoverlapping(was[ARMED].as_ptr(), (q + ARMED.start) as *mut u8, ARMED.len());
+            armed += u32::from(completed);
         }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(?outside, "physics substeps: node bytes below the armed window that running changed");
+        });
         left.fetch_add(armed, Ordering::AcqRel);
         // The phase indices as before the first step (phase 0 started and done).
         ((p + 0x968) as *mut u32).write_volatile(i968);
@@ -212,7 +253,25 @@ fn watch_extra_step() {
     ONCE.call_once(|| {
         std::thread::spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
+            // Also a frame that never comes back to the simulation while steps are cut (a hang
+            // elsewhere in the frame, 12-11: two frames after cutting began).
+            let frames = FRAMES.load(Ordering::Relaxed);
             if !IN_EXTRA.load(Ordering::Acquire) {
+                if CUTTING.load(Ordering::Relaxed) {
+                    let since = std::time::Instant::now();
+                    while FRAMES.load(Ordering::Relaxed) == frames
+                        && !IN_EXTRA.load(Ordering::Acquire)
+                        && since.elapsed() < std::time::Duration::from_secs(5)
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    if FRAMES.load(Ordering::Relaxed) == frames && !IN_EXTRA.load(Ordering::Acquire) {
+                        eprintln!("VIctory: physics substeps: no simulation for 5 s while steps are cut (frame {frames}); stacks follow");
+                        crate::physics_graph::frozen();
+                        crate::dump_stacks();
+                        return;
+                    }
+                }
                 continue;
             }
             let since = std::time::Instant::now();
@@ -221,6 +280,7 @@ fn watch_extra_step() {
             }
             if IN_EXTRA.load(Ordering::Acquire) {
                 eprintln!("VIctory: physics substeps: an extra step has not returned in 5 s; stacks follow");
+                crate::physics_graph::frozen();
                 crate::dump_stacks();
                 return;
             }

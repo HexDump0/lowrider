@@ -439,6 +439,9 @@ pub fn run(
         // Diagnostic: the physics' job-phase graph (VICTORY_PHYSICS_GRAPH_DUMP=1).
         // SAFETY: as above.
         unsafe { victory_loader::physics_graph::apply_asked(image.base(), size) };
+        // Diagnostic: the title's settings applied again (VICTORY_SETTINGS_WATCH=1).
+        // SAFETY: as above.
+        unsafe { victory_loader::settings_watch::apply_asked(image.base(), size) };
         // The boats' floating pose in short steps (VICTORY_BOAT_SUBSTEP_MS, off without it).
         // SAFETY: as above.
         unsafe { victory_loader::physics_substep::apply_boats(image.base(), size) };
